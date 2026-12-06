@@ -1,0 +1,2 @@
+# Philips Evnia Ambiglow (ENE HID LampArray) - give the logged-in user access
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="0cf2", ATTRS{idProduct}=="b207", TAG+="uaccess"

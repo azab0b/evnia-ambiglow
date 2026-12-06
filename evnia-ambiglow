@@ -1,0 +1,213 @@
+#!/usr/bin/env python3
+"""Control the Ambiglow lights of a Philips Evnia monitor on Linux.
+
+The monitor exposes a standard HID LampArray (usage page 0x59), the same
+interface Windows Dynamic Lighting uses. This tool speaks it over hidraw.
+"""
+import argparse
+import colorsys
+import fcntl
+import glob
+import math
+import os
+import signal
+import struct
+import sys
+import time
+
+VID, PID = 0x0CF2, 0xB207
+
+# Feature report IDs (from the device's report descriptor)
+R_ARRAY_ATTR = 1   # LampArrayAttributesReport
+R_LAMP_REQ = 2     # LampAttributesRequestReport
+R_LAMP_RESP = 3    # LampAttributesResponseReport
+R_MULTI = 4        # LampMultiUpdateReport (8 lamps)
+R_RANGE = 5        # LampRangeUpdateReport
+R_CONTROL = 6      # LampArrayControlReport (autonomous mode)
+
+SIZES = {R_ARRAY_ATTR: 23, R_LAMP_REQ: 3, R_LAMP_RESP: 29,
+         R_MULTI: 51, R_RANGE: 10, R_CONTROL: 2}
+UPDATE_COMPLETE = 0x01
+MULTI_MAX = 8
+
+
+def _ioc(nr, size):
+    return (3 << 30) | (size << 16) | (ord("H") << 8) | nr
+
+
+def find_hidraw():
+    want = f"HID_ID=0003:{VID:08X}:{PID:08X}"
+    for path in sorted(glob.glob("/sys/class/hidraw/hidraw*")):
+        try:
+            with open(os.path.join(path, "device/uevent")) as f:
+                if want in f.read():
+                    return "/dev/" + os.path.basename(path)
+        except OSError:
+            pass
+    return None
+
+
+class LampArray:
+    def __init__(self, dev=None):
+        dev = dev or find_hidraw()
+        if not dev:
+            sys.exit("Evnia lighting controller (0cf2:b207) not found.")
+        try:
+            self.fd = os.open(dev, os.O_RDWR)
+        except PermissionError:
+            sys.exit(f"No permission for {dev}. Install the udev rule "
+                     "(see README) and replug/reboot.")
+        self.dev = dev
+        a = self.attributes()
+        self.count = a["lamp_count"]
+        self.min_interval = a["min_update_interval_us"] / 1e6
+
+    def get(self, rid):
+        buf = bytearray(SIZES[rid])
+        buf[0] = rid
+        fcntl.ioctl(self.fd, _ioc(0x07, len(buf)), buf)
+        return bytes(buf)
+
+    def set(self, rid, payload):
+        buf = bytearray(SIZES[rid])
+        buf[0] = rid
+        buf[1:1 + len(payload)] = payload
+        fcntl.ioctl(self.fd, _ioc(0x06, len(buf)), buf)
+
+    def attributes(self):
+        d = self.get(R_ARRAY_ATTR)
+        cnt, w, h, depth, kind, interval = struct.unpack_from("<H5I", d, 1)
+        return dict(lamp_count=cnt, width_um=w, height_um=h, depth_um=depth,
+                    kind=kind, min_update_interval_us=interval)
+
+    def lamp(self, lamp_id):
+        self.set(R_LAMP_REQ, struct.pack("<H", lamp_id))
+        d = self.get(R_LAMP_RESP)
+        lid, x, y, z, latency, purposes = struct.unpack_from("<H5I", d, 1)
+        r, g, b, i, prog, binding = d[23:29]
+        return dict(id=lid, x_um=x, y_um=y, z_um=z, latency_us=latency,
+                    purposes=purposes, levels=(r, g, b, i),
+                    programmable=bool(prog), input_binding=binding)
+
+    def autonomous(self, on):
+        self.set(R_CONTROL, bytes([1 if on else 0]))
+
+    def fill(self, rgb, intensity=255):
+        r, g, b = rgb
+        self.set(R_RANGE, struct.pack("<BHH4B", UPDATE_COMPLETE, 0,
+                                      self.count - 1, r, g, b, intensity))
+
+    def frame(self, colors, intensity=255):
+        """colors: list of (r, g, b), one per lamp id."""
+        n = len(colors)
+        for start in range(0, n, MULTI_MAX):
+            chunk = colors[start:start + MULTI_MAX]
+            last = start + MULTI_MAX >= n
+            ids = list(range(start, start + len(chunk)))
+            ids += [0] * (MULTI_MAX - len(ids))
+            rgbi = b"".join(bytes((r, g, b, intensity)) for r, g, b in chunk)
+            payload = (bytes([len(chunk), UPDATE_COMPLETE if last else 0])
+                       + struct.pack("<8H", *ids) + rgbi)
+            self.set(R_MULTI, payload)
+
+
+def parse_color(s):
+    s = s.strip().lstrip("#")
+    named = {"red": "ff0000", "green": "00ff00", "blue": "0000ff",
+             "white": "ffffff", "warm": "ff8c3c", "purple": "8000ff",
+             "cyan": "00ffff", "magenta": "ff00ff", "yellow": "ffc800",
+             "orange": "ff5000", "off": "000000", "black": "000000"}
+    s = named.get(s.lower(), s)
+    if len(s) != 6:
+        raise argparse.ArgumentTypeError(f"bad color: {s}")
+    return tuple(int(s[i:i + 2], 16) for i in (0, 2, 4))
+
+
+def scale(rgb, k):
+    return tuple(max(0, min(255, round(c * k))) for c in rgb)
+
+
+def run_effect(la, fn, fps):
+    interval = max(1.0 / fps, la.min_interval)
+    la.autonomous(False)
+    stop = []
+    signal.signal(signal.SIGTERM, lambda *a: stop.append(1))
+    t0 = time.monotonic()
+    try:
+        while not stop:
+            la.frame(fn(time.monotonic() - t0))
+            time.sleep(interval)
+    except KeyboardInterrupt:
+        pass
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    p.add_argument("--device", help="hidraw node (auto-detected)")
+    p.add_argument("-b", "--brightness", type=float, default=100,
+                   help="brightness 0-100 (default 100)")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("info", help="show lamp array details")
+    sub.add_parser("auto", help="hand control back to the monitor (OSD modes)")
+    sub.add_parser("off", help="turn lights off")
+    c = sub.add_parser("color", help="static color: hex (ff8800) or name")
+    c.add_argument("color", type=parse_color)
+    g = sub.add_parser("gradient", help="static gradient across the lamps")
+    g.add_argument("colors", type=parse_color, nargs="+")
+    for name, hlp in (("rainbow", "moving rainbow"),
+                      ("breathe", "pulse one color")):
+        e = sub.add_parser(name, help=hlp + " (runs until Ctrl+C)")
+        e.add_argument("--speed", type=float, default=1.0)
+        e.add_argument("--fps", type=float, default=30)
+        if name == "breathe":
+            e.add_argument("color", type=parse_color, nargs="?",
+                           default=(255, 255, 255))
+    a = p.parse_args()
+
+    la = LampArray(a.device)
+    k = max(0.0, min(100.0, a.brightness)) / 100
+
+    if a.cmd == "info":
+        print(f"device: {la.dev}")
+        for key, val in la.attributes().items():
+            print(f"  {key}: {val}")
+        for i in range(la.count):
+            l = la.lamp(i)
+            print(f"  lamp {l['id']:3d}: pos=({l['x_um']},{l['y_um']},"
+                  f"{l['z_um']})um levels={l['levels']} "
+                  f"programmable={l['programmable']}")
+    elif a.cmd == "auto":
+        la.autonomous(True)
+    elif a.cmd == "off":
+        la.autonomous(False)
+        la.fill((0, 0, 0), 0)
+    elif a.cmd == "color":
+        la.autonomous(False)
+        la.fill(scale(a.color, k))
+    elif a.cmd == "gradient":
+        cs = a.colors if len(a.colors) > 1 else a.colors * 2
+        out = []
+        for i in range(la.count):
+            t = i / max(1, la.count - 1) * (len(cs) - 1)
+            j = min(int(t), len(cs) - 2)
+            f = t - j
+            out.append(scale(tuple(cs[j][c] * (1 - f) + cs[j + 1][c] * f
+                                   for c in range(3)), k))
+        la.autonomous(False)
+        la.frame(out)
+    elif a.cmd == "rainbow":
+        n = la.count
+
+        def fn(t):
+            return [scale([v * 255 for v in colorsys.hsv_to_rgb(
+                (i / n + t * 0.1 * a.speed) % 1, 1, 1)], k) for i in range(n)]
+        run_effect(la, fn, a.fps)
+    elif a.cmd == "breathe":
+        def fn(t):
+            lvl = (1 - math.cos(t * a.speed * 2)) / 2
+            return [scale(a.color, k * lvl)] * la.count
+        run_effect(la, fn, a.fps)
+
+
+if __name__ == "__main__":
+    main()
