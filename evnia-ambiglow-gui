@@ -127,6 +127,56 @@ def draw_text(cr, text, x, y, size, weight=Pango.Weight.NORMAL,
     return layout.get_pixel_size()
 
 
+def draw_palette(cr, w, h, stops):
+    """Rounded horizontal gradient through a palette's stops."""
+    r = min(h / 2, 6)
+    cr.new_sub_path()
+    cr.arc(w - r, r, r, -math.pi / 2, 0)
+    cr.arc(w - r, h - r, r, 0, math.pi / 2)
+    cr.arc(r, h - r, r, math.pi / 2, math.pi)
+    cr.arc(r, r, r, math.pi, 3 * math.pi / 2)
+    cr.close_path()
+    stops = stops or ["#000000"]
+    if len(stops) == 1:
+        stops = stops * 2
+    grad = cairo.LinearGradient(0, 0, w, 0)
+    for i, c in enumerate(stops):
+        cr_r, cr_g, cr_b = (int(c[k:k + 2], 16) / 255 for k in (1, 3, 5))
+        grad.add_color_stop_rgb(i / (len(stops) - 1), cr_r, cr_g, cr_b)
+    cr.set_source(grad)
+    cr.fill_preserve()
+    cr.set_source_rgba(1, 1, 1, 0.12)
+    cr.set_line_width(1)
+    cr.stroke()
+
+
+def palette_dropdown(names):
+    """DropDown whose rows (and button) show each palette's colours."""
+    model = Gtk.StringList.new(names)
+    factory = Gtk.SignalListItemFactory()
+
+    def setup(_f, item):
+        box = Gtk.Box(spacing=10)
+        area = Gtk.DrawingArea(content_width=72, content_height=16,
+                               valign=Gtk.Align.CENTER)
+        box.append(area)
+        box.append(Gtk.Label(xalign=0))
+        item.set_child(box)
+
+    def bind(_f, item):
+        box = item.get_child()
+        area, label = box.get_first_child(), box.get_last_child()
+        name = item.get_item().get_string()
+        label.set_label(name.replace("-", " ").title())
+        stops = fx.PALETTES.get(name, [])
+        area.set_draw_func(lambda _a, cr, w, h: draw_palette(cr, w, h, stops))
+        area.queue_draw()
+
+    factory.connect("setup", setup)
+    factory.connect("bind", bind)
+    return Gtk.DropDown(model=model, factory=factory)
+
+
 def swatch_colors(effect_id, n=24):
     """A representative still of an effect for its card."""
     if reactive.is_reactive(effect_id):
@@ -548,8 +598,11 @@ class Window(Adw.ApplicationWindow):
         elif p.kind in ("choice", "palette"):
             options = list(p.choices) if p.kind == "choice" \
                 else list(fx.PALETTES)
-            dd = Gtk.DropDown.new_from_strings(
-                [o.replace("-", " ").title() for o in options])
+            if p.kind == "palette":
+                dd = palette_dropdown(options)
+            else:
+                dd = Gtk.DropDown.new_from_strings(
+                    [o.replace("-", " ").title() for o in options])
             if value in options:
                 dd.set_selected(options.index(value))
             dd.connect("notify::selected", lambda d, *_: setv(
