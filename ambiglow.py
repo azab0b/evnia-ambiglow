@@ -8,6 +8,8 @@ import glob
 import math
 import os
 import struct
+import threading
+import time
 
 VID, PID = 0x0CF2, 0xB207
 
@@ -104,30 +106,111 @@ class LampArray:
 
     def autonomous(self, on):
         self.set(R_CONTROL, bytes([1 if on else 0]))
+        self._last = None
 
     def fill(self, rgb, intensity=255):
         r, g, b = rgb
         self.set(R_RANGE, struct.pack("<BHH4B", UPDATE_COMPLETE, 0,
                                       self.count - 1, r, g, b, intensity))
+        self._last = None
 
-    def frame(self, colors, intensity=255):
+    def frame(self, colors, intensity=255, force=False):
         """colors: list of (r, g, b), one per lamp id, or one per strip
-        position when self.path is set."""
+        position when self.path is set.
+
+        Only lamps whose colour changed since the last frame are sent, packed
+        8 to a report (each report costs ~3 ms on the 12 Mbit/s bus). The
+        last report carries the update-complete flag. Returns the number of
+        reports sent.
+        """
         if self.path:
             placed = [(0, 0, 0)] * len(self.path)
             for k, lamp_id in enumerate(self.path):
                 placed[lamp_id] = colors[k]
             colors = placed
-        n = len(colors)
-        for start in range(0, n, MULTI_MAX):
-            chunk = colors[start:start + MULTI_MAX]
-            last = start + MULTI_MAX >= n
-            ids = list(range(start, start + len(chunk)))
-            ids += [0] * (MULTI_MAX - len(ids))
-            rgbi = b"".join(bytes((r, g, b, intensity)) for r, g, b in chunk)
-            payload = (bytes([len(chunk), UPDATE_COMPLETE if last else 0])
-                       + struct.pack("<8H", *ids) + rgbi)
+        colors = [tuple(c) for c in colors]
+        last = getattr(self, "_last", None)
+        if force or last is None or len(last) != len(colors):
+            changed = list(range(len(colors)))
+        else:
+            changed = [i for i, c in enumerate(colors) if c != last[i]]
+        self._last = colors
+        for start in range(0, len(changed), MULTI_MAX):
+            ids = changed[start:start + MULTI_MAX]
+            final = start + MULTI_MAX >= len(changed)
+            rgbi = b"".join(bytes((*colors[i], intensity)) for i in ids)
+            payload = (bytes([len(ids), UPDATE_COMPLETE if final else 0])
+                       + struct.pack("<8H", *(ids + [0] * (MULTI_MAX - len(ids))))
+                       + rgbi)
             self.set(R_MULTI, payload)
+        return (len(changed) + MULTI_MAX - 1) // MULTI_MAX
+
+
+class FrameSender:
+    """Writes to the device on its own thread so callers never block.
+
+    Frames are coalesced: only the newest pending frame is sent, at most once
+    per the device's minimum update interval. Control calls (autonomous mode,
+    fills) run in order before the next frame. on_error(exc) is called from
+    the sender thread if the device goes away.
+    """
+
+    def __init__(self, la, on_error=None):
+        self.la = la
+        self.on_error = on_error
+        self._cv = threading.Condition()
+        self._frame = None
+        self._calls = []
+        self._stop = False
+        self._thread = threading.Thread(target=self._run, daemon=True,
+                                        name="ambiglow-sender")
+        self._thread.start()
+
+    def frame(self, colors):
+        with self._cv:
+            self._frame = list(colors)
+            self._cv.notify()
+
+    def call(self, fn):
+        """Run fn(la) on the sender thread, in order; drops a pending frame."""
+        with self._cv:
+            self._frame = None
+            self._calls.append(fn)
+            self._cv.notify()
+
+    def close(self, timeout=1.0):
+        with self._cv:
+            self._stop = True
+            self._cv.notify()
+        self._thread.join(timeout)
+        self.la.close()
+
+    def _run(self):
+        next_ok = 0.0
+        while True:
+            with self._cv:
+                while not (self._stop or self._calls or self._frame):
+                    self._cv.wait()
+                if self._stop:
+                    return
+                calls, self._calls = self._calls, []
+                frame = None
+                if not calls:
+                    wait = next_ok - time.monotonic()
+                    if wait > 0:
+                        self._cv.wait(wait)
+                        continue
+                    frame, self._frame = self._frame, None
+            try:
+                for fn in calls:
+                    fn(self.la)
+                if frame is not None:
+                    next_ok = time.monotonic() + self.la.min_interval
+                    self.la.frame(frame)
+            except OSError as e:
+                if self.on_error:
+                    self.on_error(e)
+                return
 
 
 # --- colors and effects (pure functions, used by CLI, GUI and preview) ---

@@ -13,6 +13,7 @@ import time
 import ambiglow as ag
 import effects as fx
 import lamplayout
+import reactive
 
 CONFIG_DIR = os.path.join(os.environ.get("XDG_CONFIG_HOME")
                           or os.path.expanduser("~/.config"), "evnia-ambiglow")
@@ -28,7 +29,8 @@ FPS = 30
 
 DEFAULTS = dict(enabled=True, monitor=False, effect=None, params={},
                 brightness=85, category="All", keep_running=True,
-                layout="around")
+                layout="around", tray=True, capture_token=None,
+                last_effect=None)
 
 
 def default_effect():
@@ -126,7 +128,7 @@ def stop_background():
 
 
 def spawn_background():
-    subprocess.Popen([sys.executable, GUI, "--restore"],
+    subprocess.Popen([sys.executable, GUI, "--restore", "--headless"],
                      start_new_session=True, stdin=subprocess.DEVNULL,
                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
@@ -153,9 +155,15 @@ def autostart_enabled():
 # --- headless runner ---
 
 def restore():
-    """Apply saved settings; keep animating until SIGTERM if needed."""
+    """Apply saved settings; keep animating until SIGTERM if needed.
+
+    With the tray icon enabled, this starts the app hidden in the tray
+    instead (the app then runs effects itself).
+    """
     stop_background()
     s = load()
+    if s["tray"] and "--headless" not in sys.argv:
+        os.execv(sys.executable, [sys.executable, GUI, "--hidden"])
     la = None
     for _ in range(30):  # at login the device may appear a bit late
         try:
@@ -172,8 +180,12 @@ def restore():
     if s["monitor"]:
         la.autonomous(True)
         return
+    positions = lamplayout.read_positions(la)
+    if reactive.is_reactive(s["effect"]):
+        _run_reactive(s, la, positions)
+        return
     eff = fx.create(s["effect"], la.count, params_for(s, s["effect"]))
-    path = lamplayout.order(lamplayout.read_positions(la), s["layout"])
+    path = lamplayout.order(positions, s["layout"])
 
     def out(strip):
         return lamplayout.place(scaled(strip, s["brightness"]), path)
@@ -198,6 +210,46 @@ def restore():
     except OSError:
         pass  # device went away
     finally:
+        try:
+            if _running_pid() in (os.getpid(), None):
+                os.remove(PIDFILE)
+        except OSError:
+            pass
+
+
+def _write_pid():
+    with open(PIDFILE, "w") as f:
+        f.write(str(os.getpid()))
+
+
+def _run_reactive(s, la, positions):
+    from gi.repository import GLib
+    loop = GLib.MainLoop()
+    sender = ag.FrameSender(la, on_error=lambda e: GLib.idle_add(loop.quit))
+    sender.call(lambda d: d.autonomous(False))
+
+    def token(t):
+        s2 = load()
+        s2["capture_token"] = t
+        save(s2)
+
+    def error(msg):
+        print(f"Ambiglow screen sync: {msg}", file=sys.stderr)
+        loop.quit()
+
+    engine = reactive.ReactiveEngine(
+        positions, params_for(s, s["effect"]), s["brightness"], sender.frame,
+        restore_token=s["capture_token"], on_token=token, on_error=error)
+    _write_pid()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, sig,
+                             lambda *a: loop.quit() or False)
+    engine.start()
+    try:
+        loop.run()
+    finally:
+        engine.stop()
+        sender.close()
         try:
             if _running_pid() in (os.getpid(), None):
                 os.remove(PIDFILE)

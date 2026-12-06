@@ -3,8 +3,11 @@
 set -e
 here=$(cd "$(dirname "$0")" && pwd)
 bin="$HOME/.local/bin"
-apps="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
-mkdir -p "$bin" "$apps"
+data="${XDG_DATA_HOME:-$HOME/.local/share}"
+apps="$data/applications"
+icons="$data/icons/hicolor/scalable/apps"
+mkdir -p "$bin" "$apps" "$icons"
+ln -sf "$here/icons/hicolor/scalable/apps/io.github.azab0b.EvniaAmbiglow.svg" "$icons/"
 
 ln -sf "$here/evnia-ambiglow" "$bin/evnia-ambiglow"
 ln -sf "$here/evnia-ambiglow-gui" "$bin/evnia-ambiglow-gui"
@@ -15,7 +18,8 @@ Type=Application
 Name=Ambiglow
 Comment=Control Philips Evnia Ambiglow lights
 Exec=$here/evnia-ambiglow-gui
-Icon=preferences-desktop-color
+Icon=io.github.azab0b.EvniaAmbiglow
+StartupWMClass=io.github.azab0b.EvniaAmbiglow
 Categories=Settings;HardwareSettings;
 Keywords=evnia;philips;rgb;lights;led;
 StartupNotify=true

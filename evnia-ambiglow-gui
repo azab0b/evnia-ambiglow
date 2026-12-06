@@ -2,10 +2,14 @@
 """Ambiglow: GTK4/libadwaita control panel for Philips Evnia Ambiglow lights.
 
   evnia-ambiglow-gui            open the window
-  evnia-ambiglow-gui --restore  headless: apply saved settings (used at login
-                                and to keep effects running after closing)
+  evnia-ambiglow-gui --hidden   start in the system tray (used at login)
+  evnia-ambiglow-gui --restore  apply saved settings at login: starts the
+                                tray app, or runs headless without the tray
+                                (also used to keep effects running after
+                                closing when the tray is off)
 """
 import math
+import os
 import sys
 import time
 
@@ -27,8 +31,11 @@ import ambiglow as ag  # noqa: E402
 import ambiglow_runner as run  # noqa: E402
 import effects as fx  # noqa: E402
 import lamplayout  # noqa: E402
+import reactive  # noqa: E402
+import tray as tray_mod  # noqa: E402
 
 APP_ID = "io.github.azab0b.EvniaAmbiglow"
+ICON_DIR = os.path.join(os.path.dirname(os.path.realpath(__file__)), "icons")
 ACCENT = "#9db1ff"
 TINTS = ["#9db1ff", "#ff8a3c", "#ff3d7f", "#00e5c0", "#b26bff", "#ffffff"]
 
@@ -122,6 +129,9 @@ def draw_text(cr, text, x, y, size, weight=Pango.Weight.NORMAL,
 
 def swatch_colors(effect_id, n=24):
     """A representative still of an effect for its card."""
+    if reactive.is_reactive(effect_id):
+        return [(40, 90, 200), (120, 60, 220), (230, 70, 120), (250, 150, 40),
+                (60, 200, 160)]
     try:
         e = fx.create(effect_id, n)
         cols = None
@@ -251,16 +261,20 @@ class Window(Adw.ApplicationWindow):
         super().__init__(application=app, title="Ambiglow",
                          css_classes=["ambiglow"])
         self.set_default_size(1180, 900)
+        self.app = app
         run.stop_background()
         self.s = run.load()
         self.la = None
+        self.sender = None
+        self.engine = None
+        self.engine_status = ""
         self.effect = None
         self.colors = []
         self.timer = None
+        self.preview_timer = None
         self.t0 = self.last = time.monotonic()
         self.save_id = None
         self.cards = {}
-        self.param_widgets = []
         self.positions = lamplayout.EVNIA_27M2N8500
         self.bounds = lamplayout.DEFAULT_BOUNDS
         self.path = lamplayout.order(self.positions, self.s["layout"])
@@ -271,13 +285,10 @@ class Window(Adw.ApplicationWindow):
         self.banner.connect("button-clicked", lambda *_: self.connect_device())
         view.add_top_bar(self.banner)
 
-        scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER)
         page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=20,
                        margin_start=20, margin_end=20, margin_bottom=20,
                        margin_top=4)
-        clamp = Adw.Clamp(maximum_size=1240, child=page)
-        scroll.set_child(clamp)
-        view.set_content(scroll)
+        view.set_content(Adw.Clamp(maximum_size=1240, child=page))
         self.set_content(view)
 
         heroframe = Gtk.Box(css_classes=["hero"],
@@ -286,24 +297,30 @@ class Window(Adw.ApplicationWindow):
         heroframe.append(self.hero)
         page.append(heroframe)
 
-        self.body = Gtk.Box(spacing=20)
-        page.append(self.body)
-        self.body.append(self.build_effects())
-        self.body.append(self.build_panel())
+        # effects scroll on their own; the Adjust panel stays in place
+        body = Gtk.Box(spacing=20, vexpand=True)
+        page.append(body)
+        body.append(self.build_effects())
+        self.panel_scroll = Gtk.ScrolledWindow(
+            hscrollbar_policy=Gtk.PolicyType.NEVER, propagate_natural_height=True,
+            valign=Gtk.Align.START, width_request=320)
+        self.panel_scroll.set_child(self.build_panel())
+        body.append(self.panel_scroll)
 
         bp = Adw.Breakpoint.new(Adw.BreakpointCondition.parse(
-            "max-width: 880sp"))
-        bp.add_setter(self.body, "orientation", Gtk.Orientation.VERTICAL)
-        bp.add_setter(self.panel, "width-request", -1)
+            "max-width: 900sp"))
+        bp.add_setter(self.panel_scroll, "width-request", 270)
+        bp.add_setter(self.hero, "content-height", 220)
         self.add_breakpoint(bp)
 
-        self.connect("close-request", self.on_close)
+        self.connect("close-request", self.on_close_request)
+        self.update_tray_ui()
         self.connect_device()
 
     # ---------- building ----------
 
     def build_header(self):
-        header = Adw.HeaderBar()
+        self.header = Adw.HeaderBar()
         left = Gtk.Box(spacing=12, margin_start=6)
         self.logo = Gtk.DrawingArea(content_width=30, content_height=30,
                                     valign=Gtk.Align.CENTER)
@@ -316,8 +333,16 @@ class Window(Adw.ApplicationWindow):
         self.subtitle = Gtk.Label(xalign=0, css_classes=["dim", "caption"])
         titles.append(self.subtitle)
         left.append(titles)
-        header.pack_start(left)
-        header.set_title_widget(Gtk.Box())
+        self.header.pack_start(left)
+        self.header.set_title_widget(Gtk.Box())
+
+        # with the tray on, this replaces the window's minimize button
+        self.to_tray = Gtk.Button(icon_name="go-down-symbolic",
+                                  css_classes=["circular", "flat"],
+                                  valign=Gtk.Align.CENTER,
+                                  tooltip_text="Minimize to tray")
+        self.to_tray.connect("clicked", lambda *_: self.hide_to_tray())
+        self.header.pack_end(self.to_tray)
 
         self.power = Gtk.ToggleButton(css_classes=["pill", "power"],
                                       active=self.s["enabled"],
@@ -329,8 +354,8 @@ class Window(Adw.ApplicationWindow):
         pbox.append(self.power_label)
         self.power.set_child(pbox)
         self.power.connect("toggled", self.on_power)
-        header.pack_end(self.power)
-        return header
+        self.header.pack_end(self.power)
+        return self.header
 
     def build_effects(self):
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14,
@@ -363,27 +388,29 @@ class Window(Adw.ApplicationWindow):
                                 column_spacing=12, row_spacing=12,
                                 homogeneous=True, min_children_per_line=2,
                                 max_children_per_line=8,
-                                valign=Gtk.Align.START)
+                                valign=Gtk.Align.START, margin_end=8)
         for cls in fx.EFFECTS.values():
             card = EffectCard(self, cls)
             self.cards[cls.id] = card
             self.grid.append(card)
         self.grid.set_filter_func(self.filter_card)
-        box.append(self.grid)
+        scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER,
+                                    vexpand=True, child=self.grid)
+        box.append(scroll)
         return box
 
     def build_panel(self):
         self.panel = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16,
-                             css_classes=["panel"], width_request=300,
-                             valign=Gtk.Align.START)
+                             css_classes=["panel"], valign=Gtk.Align.START)
         self.panel.append(Gtk.Label(label="Adjust", xalign=0,
                                     css_classes=["section-title"]))
         b_row, self.brightness = self.slider("Brightness", 0, 100, 1,
                                              self.s["brightness"], "%")
         self.brightness.connect("value-changed", self.on_brightness)
         self.panel.append(b_row)
-        lrow = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-        lrow.append(Gtk.Label(label="Light path", xalign=0))
+        self.layout_row = Gtk.Box(orientation=Gtk.Orientation.VERTICAL,
+                                  spacing=8)
+        self.layout_row.append(Gtk.Label(label="Light path", xalign=0))
         keys = list(lamplayout.LAYOUTS)
         self.layout_dd = Gtk.DropDown.new_from_strings(
             list(lamplayout.LAYOUTS.values()))
@@ -392,8 +419,8 @@ class Window(Adw.ApplicationWindow):
                                         "monitor's lamps")
         self.layout_dd.connect("notify::selected", lambda d, *_:
                                self.on_layout(keys[d.get_selected()]))
-        lrow.append(self.layout_dd)
-        self.panel.append(lrow)
+        self.layout_row.append(self.layout_dd)
+        self.panel.append(self.layout_row)
         self.params_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL,
                                   spacing=16)
         self.panel.append(self.params_box)
@@ -403,13 +430,17 @@ class Window(Adw.ApplicationWindow):
             "Let monitor control lights",
             "Use the monitor's own menu modes, such as screen-following.",
             self.s["monitor"], self.on_monitor)
+        self.tray_sw = self.switch_row(
+            "Show in system tray", "Closing or minimizing keeps Ambiglow "
+            "running in the tray.", self.s["tray"], self.on_tray)
         self.login_sw = self.switch_row(
             "Restore at login", "Apply these settings when you sign in.",
             run.autostart_enabled(), lambda sw, *_: run.set_autostart(
                 sw.get_active()))
         self.keep_sw = self.switch_row(
-            "Keep effects running", "Animations continue after you close "
-            "this window.", self.s["keep_running"], self.on_keep)
+            "Keep effects running", "Without the tray, animations continue "
+            "after you close this window.", self.s["keep_running"],
+            self.on_keep)
         return self.panel
 
     def slider(self, title, lo, hi, step, value, unit):
@@ -460,6 +491,11 @@ class Window(Adw.ApplicationWindow):
         def setv(v):
             self.s["params"].setdefault(eid, {})[p.key] = v
             self.queue_save()
+            if self.engine is not None:
+                if not self.engine.update({p.key: v}):
+                    self.stop_engine()
+                    self.apply()
+                return
             if self.effect is None or not hasattr(self.effect, "update"):
                 self.restart_effect()
                 return
@@ -471,7 +507,7 @@ class Window(Adw.ApplicationWindow):
 
         if p.kind in ("float", "int"):
             step = p.step if p.kind == "float" else max(1, p.step or 1)
-            unit = "×" if p.key == "speed" else ""
+            unit = "×" if p.key in ("speed", "saturation") else ""
             row, scale = self.slider(p.label, p.min, p.max, step, value, unit)
             scale.connect("value-changed", lambda s: setv(
                 int(round(s.get_value())) if p.kind == "int"
@@ -525,13 +561,18 @@ class Window(Adw.ApplicationWindow):
     # ---------- device ----------
 
     def connect_device(self):
-        if self.la:
-            self.la.close()
+        self.stop_engine()
+        if self.sender:
+            self.sender.close()
+            self.sender = None
+        self.la = None
         try:
             self.la = ag.LampArray()
             self.positions = lamplayout.read_positions(self.la)
             a = self.la.attributes()
             self.bounds = (a["width_um"] or 1, a["height_um"] or 1)
+            self.sender = ag.FrameSender(
+                self.la, on_error=lambda e: GLib.idle_add(self.device_lost, e))
             self.banner.set_revealed(False)
             self.subtitle.set_label(f"Philips Evnia · {self.la.count} lamps "
                                     "· Connected")
@@ -539,27 +580,31 @@ class Window(Adw.ApplicationWindow):
             self.la = None
             self.positions = lamplayout.EVNIA_27M2N8500
             self.bounds = lamplayout.DEFAULT_BOUNDS
-            self.banner.set_title(str(e))
-            self.banner.set_revealed(True)
+            self.show_error(str(e))
             self.subtitle.set_label("Philips Evnia · Not connected")
         self.path = lamplayout.order(self.positions, self.s["layout"])
         self.build_params()
         self.apply()
 
+    def device_lost(self, e):
+        self.stop_engine()
+        if self.sender:
+            self.sender = None
+        self.la = None
+        self.show_error(f"Lost connection to the monitor: {e}")
+        self.subtitle.set_label("Philips Evnia · Not connected")
+        return False
+
+    def show_error(self, text):
+        self.banner.set_title(text)
+        self.banner.set_revealed(True)
+
     def lamp_count(self):
         return len(self.positions)
 
     def send(self, fn):
-        if not self.la:
-            return
-        try:
-            fn(self.la)
-        except OSError as e:
-            self.la.close()
-            self.la = None
-            self.banner.set_title(f"Lost connection to the monitor: {e}")
-            self.banner.set_revealed(True)
-            self.subtitle.set_label("Philips Evnia · Not connected")
+        if self.sender:
+            self.sender.call(fn)
 
     # ---------- state ----------
 
@@ -580,28 +625,36 @@ class Window(Adw.ApplicationWindow):
         self.t0 = self.last = time.monotonic()
         self.apply()
 
+    def stop_timers(self):
+        for attr in ("timer", "preview_timer"):
+            if getattr(self, attr):
+                GLib.source_remove(getattr(self, attr))
+                setattr(self, attr, None)
+
     def apply(self):
         s = self.s
-        if self.effect is None or getattr(self.effect, "n",
-                                          self.lamp_count()) != self.lamp_count():
+        if self.effect is None or self.effect.id != s["effect"] or \
+                getattr(self.effect, "n", 0) != self.lamp_count():
             eid = s["effect"]
             self.effect = fx.create(eid, self.lamp_count(),
                                     run.params_for(s, eid))
-        if self.timer:
-            GLib.source_remove(self.timer)
-            self.timer = None
+        self.stop_timers()
         self.power_label.set_label("Lights on" if s["enabled"]
                                    else "Lights off")
         controls = s["enabled"] and not s["monitor"]
+        is_reactive = reactive.is_reactive(s["effect"])
         self.grid.set_sensitive(controls)
         self.params_box.set_sensitive(controls)
         self.brightness.set_sensitive(controls)
+        self.layout_row.set_visible(not is_reactive)
         self.layout_dd.set_sensitive(controls)
         self.monitor_sw.set_sensitive(s["enabled"])
         for eid, card in self.cards.items():
             (card.add_css_class if eid == s["effect"]
              else card.remove_css_class)("selected")
 
+        if not controls or not is_reactive:
+            self.stop_engine()
         if not s["enabled"]:
             self.colors = [(0, 0, 0)] * self.lamp_count()
             self.send(lambda la: (la.autonomous(False),
@@ -609,6 +662,9 @@ class Window(Adw.ApplicationWindow):
         elif s["monitor"]:
             self.colors = []
             self.send(lambda la: la.autonomous(True))
+        elif is_reactive:
+            self.start_engine()
+            self.preview_timer = GLib.timeout_add(33, self.redraw)
         else:
             self.render_frame(first=True)
             if self.effect.animated:
@@ -617,8 +673,8 @@ class Window(Adw.ApplicationWindow):
                     interval = max(interval, self.la.min_interval)
                 self.timer = GLib.timeout_add(round(interval * 1000),
                                               self.tick)
-        self.hero.queue_draw()
-        self.logo.queue_draw()
+        self.redraw()
+        self.update_tooltip()
 
     def render_frame(self, first=False):
         now = time.monotonic()
@@ -631,17 +687,71 @@ class Window(Adw.ApplicationWindow):
         self.last = now
         self.colors = lamplayout.place(run.scaled(raw, self.s["brightness"]),
                                        self.path)
-        if first:
-            self.send(lambda la: (la.autonomous(False),
-                                  la.frame(self.colors)))
-        else:
-            self.send(lambda la: la.frame(self.colors))
+        if self.sender:
+            if first:
+                self.sender.call(lambda la: la.autonomous(False))
+            self.sender.frame(self.colors)
 
     def tick(self):
         self.render_frame()
-        self.hero.queue_draw()
-        self.logo.queue_draw()
+        self.redraw()
         return GLib.SOURCE_CONTINUE
+
+    def redraw(self):
+        if self.get_visible():
+            self.hero.queue_draw()
+            self.logo.queue_draw()
+        return GLib.SOURCE_CONTINUE
+
+    # ---------- screen sync ----------
+
+    def start_engine(self):
+        if self.engine is not None:
+            self.engine.brightness = self.s["brightness"]
+            return
+        self.engine_status = "Starting screen capture…"
+        self.colors = [(0, 0, 0)] * self.lamp_count()
+        self.send(lambda la: la.autonomous(False))
+
+        def colors(cols):  # streaming thread
+            self.colors = cols
+            if self.sender:
+                self.sender.frame(cols)
+
+        def token(t):
+            self.s["capture_token"] = t
+            self.queue_save()
+
+        def error(msg):
+            self.engine = None
+            self.engine_status = msg
+            self.show_error(msg)
+            self.redraw()
+
+        def status(mode):
+            label = {"va-dmabuf": "GPU, zero-copy", "va": "GPU",
+                     "cpu": "CPU"}.get(mode, mode)
+            self.engine_status = f"{self.engine.params['rate']} Hz · {label}"
+            self.redraw()
+
+        try:
+            self.engine = reactive.ReactiveEngine(
+                self.positions, run.params_for(self.s, self.s["effect"]),
+                self.s["brightness"], colors,
+                restore_token=self.s.get("capture_token"), on_token=token,
+                on_error=error, on_status=status)
+            self.engine.start()
+        except Exception as e:  # missing numpy/GStreamer etc.
+            self.engine = None
+            error(f"Screen sync unavailable: {e}")
+
+    def stop_engine(self):
+        if self.engine is not None:
+            self.engine.stop()
+            self.engine = None
+            self.engine_status = ""
+
+    # ---------- text ----------
 
     def hero_text(self):
         cls = fx.EFFECTS[self.s["effect"]]
@@ -656,6 +766,8 @@ class Window(Adw.ApplicationWindow):
     def hero_info(self):
         if not self.s["enabled"] or self.s["monitor"]:
             return ""
+        if reactive.is_reactive(self.s["effect"]):
+            return f"{self.s['brightness']}% · {self.engine_status}"
         return f"{self.s['brightness']}% · " + (
             "animated" if self.effect.animated else "static")
 
@@ -678,6 +790,7 @@ class Window(Adw.ApplicationWindow):
     def select_effect(self, eid):
         if eid == self.s["effect"]:
             return
+        self.stop_engine()
         self.s["effect"] = eid
         self.build_params()
         self.restart_effect()
@@ -697,6 +810,9 @@ class Window(Adw.ApplicationWindow):
             self.grid.invalidate_filter()
             self.queue_save()
 
+    def set_enabled(self, on):
+        self.power.set_active(on)  # triggers on_power
+
     def on_power(self, btn):
         self.s["enabled"] = btn.get_active()
         self.apply()
@@ -704,9 +820,12 @@ class Window(Adw.ApplicationWindow):
 
     def on_brightness(self, scale):
         self.s["brightness"] = round(scale.get_value())
-        if not (self.effect and self.effect.animated):
+        if self.engine is not None:
+            self.engine.brightness = self.s["brightness"]
+        elif not (self.effect and self.effect.animated):
             self.render_frame(first=True)
-        self.hero.queue_draw()
+        self.redraw()
+        self.update_tooltip()
         self.queue_save()
 
     def on_layout(self, key):
@@ -724,23 +843,111 @@ class Window(Adw.ApplicationWindow):
         self.s["keep_running"] = sw.get_active()
         self.queue_save()
 
-    def on_close(self, *_):
-        if self.timer:
-            GLib.source_remove(self.timer)
-            self.timer = None
+    def on_tray(self, sw, *_):
+        self.s["tray"] = sw.get_active()
+        self.queue_save()
+        self.app.set_tray(self.s["tray"])
+        self.update_tray_ui()
+
+    # ---------- tray ----------
+
+    def update_tray_ui(self):
+        tray = self.s["tray"]
+        self.to_tray.set_visible(tray)
+        # our own button stands in for the minimize button: on Wayland an
+        # app can't tell when it has been minimized, so it couldn't follow
+        self.header.set_decoration_layout(":maximize,close" if tray else None)
+        self.keep_sw.set_sensitive(not tray)
+
+    def hide_to_tray(self):
+        run.save(self.s)
+        self.set_visible(False)
+
+    def toggle_visible(self):
+        if self.get_visible():
+            self.hide_to_tray()
+        else:
+            self.present()
+            self.redraw()
+
+    def update_tooltip(self):
+        tray = self.app.tray
+        if not tray:
+            return
+        if not self.s["enabled"]:
+            text = "Lights off"
+        elif self.s["monitor"]:
+            text = "Monitor control"
+        else:
+            text = (f"{fx.EFFECTS[self.s['effect']].name} · "
+                    f"{self.s['brightness']}%")
+        tray.set_tooltip(text)
+        tray.refresh_menu()
+
+    def nudge_brightness(self, delta):
+        step = 5 if delta > 0 else -5
+        self.brightness.set_value(max(0, min(100, self.s["brightness"] +
+                                             step)))
+
+    def tray_menu(self):
+        s = self.s
+        return [
+            {"label": "Hide Ambiglow" if self.get_visible()
+             else "Show Ambiglow", "action": self.toggle_visible},
+            None,
+            {"label": "Lights on", "checked": s["enabled"],
+             "action": lambda: self.set_enabled(not s["enabled"])},
+            {"label": "Screen Sync",
+             "checked": reactive.is_reactive(s["effect"]),
+             "enabled": s["enabled"] and not s["monitor"],
+             "action": self.toggle_screen_sync},
+            {"label": "Let monitor control lights", "checked": s["monitor"],
+             "enabled": s["enabled"],
+             "action": lambda: self.monitor_sw.set_active(not s["monitor"])},
+            None,
+            {"label": "Quit", "action": self.app.quit_all},
+        ]
+
+    def toggle_screen_sync(self):
+        if reactive.is_reactive(self.s["effect"]):
+            target = self.s.get("last_effect") or run.default_effect()
+            if target not in fx.EFFECTS or reactive.is_reactive(target):
+                target = run.default_effect()
+        else:
+            self.s["last_effect"] = self.s["effect"]
+            target = reactive.ScreenSync.id
+        self.select_effect(target)
+
+    # ---------- closing ----------
+
+    def on_close_request(self, *_):
+        if self.s["tray"] and self.app.tray:
+            self.hide_to_tray()
+            return True
+        self.shutdown(spawn_background=True)
+        return False
+
+    def shutdown(self, spawn_background=False):
+        self.stop_timers()
+        self.stop_engine()
         if self.save_id:
             GLib.source_remove(self.save_id)
+            self.save_id = None
         run.save(self.s)
-        if self.la:
-            self.la.close()
-            if self.s["keep_running"] and run.is_animated(self.s):
+        if self.sender:
+            self.sender.close()
+            self.sender = None
+            if spawn_background and self.s["keep_running"] and \
+                    run.is_animated(self.s):
                 run.spawn_background()
-        return False
 
 
 class App(Adw.Application):
-    def __init__(self):
+    def __init__(self, hidden=False):
         super().__init__(application_id=APP_ID)
+        self.start_hidden = hidden
+        self.tray = None
+        self.held = False
 
     def do_startup(self):
         Adw.Application.do_startup(self)
@@ -751,11 +958,47 @@ class App(Adw.Application):
         Gtk.StyleContext.add_provider_for_display(
             Gdk.Display.get_default(), prov,
             Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        Gtk.IconTheme.get_for_display(Gdk.Display.get_default()) \
+            .add_search_path(ICON_DIR)
+        Gtk.Window.set_default_icon_name(APP_ID)
 
     def do_activate(self):
-        win = self.get_active_window() or Window(self)
+        win = self.get_active_window()
+        first = win is None
+        if first:
+            win = Window(self)
+            self.win = win
+            self.set_tray(win.s["tray"])
+        if first and self.start_hidden and self.tray:
+            return  # started at login: live in the tray
         win.present()
+
+    def set_tray(self, on):
+        if on and not self.tray:
+            self.tray = tray_mod.TrayIcon(
+                APP_ID, "Ambiglow", APP_ID, ICON_DIR, self.win.tray_menu,
+                on_activate=self.win.toggle_visible,
+                on_scroll=self.win.nudge_brightness)
+            self.tray.show()
+            self.hold()
+            self.held = True
+            self.win.update_tooltip()
+        elif not on and self.tray:
+            self.tray.hide()
+            self.tray = None
+            if self.held:
+                self.release()
+                self.held = False
+            if not self.win.get_visible():
+                self.win.present()
+
+    def quit_all(self):
+        self.win.shutdown()
+        if self.tray:
+            self.tray.hide()
+            self.tray = None
+        self.quit()
 
 
 if __name__ == "__main__":
-    sys.exit(App().run(sys.argv[:1]))
+    sys.exit(App(hidden="--hidden" in sys.argv[1:]).run(sys.argv[:1]))
