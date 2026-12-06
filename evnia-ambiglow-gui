@@ -1,0 +1,330 @@
+#!/usr/bin/env python3
+"""GTK4/libadwaita control panel for Philips Evnia Ambiglow."""
+import json
+import math
+import os
+import sys
+import time
+
+import gi
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+gi.require_foreign("cairo")
+from gi.repository import Adw, Gdk, GLib, Gtk  # noqa: E402
+
+import ambiglow as ag  # noqa: E402
+
+APP_ID = "io.github.azab0b.EvniaAmbiglow"
+CONFIG = os.path.join(GLib.get_user_config_dir(), "evnia-ambiglow",
+                      "settings.json")
+DEFAULTS = dict(enabled=True, mode="color", color="#ff8c3c",
+                grad_start="#ff0060", grad_end="#3060ff", breathe="#8000ff",
+                brightness=80, speed=1.0)
+MODES = [("monitor", "Monitor"), ("color", "Color"), ("gradient", "Gradient"),
+         ("rainbow", "Rainbow"), ("breathe", "Breathe")]
+ANIMATED = {"rainbow", "breathe"}
+PREVIEW_LAMPS = 24  # used for the preview when no device is connected
+
+
+def load_settings():
+    s = dict(DEFAULTS)
+    try:
+        with open(CONFIG) as f:
+            s.update({k: v for k, v in json.load(f).items() if k in DEFAULTS})
+    except (OSError, ValueError):
+        pass
+    return s
+
+
+def save_settings(s):
+    os.makedirs(os.path.dirname(CONFIG), exist_ok=True)
+    tmp = CONFIG + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(s, f, indent=2)
+    os.replace(tmp, CONFIG)
+
+
+def rgba_to_hex(rgba):
+    return ag.to_hex([round(c * 255) for c in (rgba.red, rgba.green,
+                                                rgba.blue)])
+
+
+def hex_to_rgba(h):
+    rgba = Gdk.RGBA()
+    rgba.parse(h)
+    return rgba
+
+
+class Window(Adw.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title="Ambiglow")
+        self.set_default_size(520, 640)
+        self.s = load_settings()
+        self.la = None
+        self.colors = []
+        self.timer = None
+        self.t0 = time.monotonic()
+
+        view = Adw.ToolbarView()
+        header = Adw.HeaderBar()
+        self.power = Gtk.Switch(active=self.s["enabled"],
+                                valign=Gtk.Align.CENTER,
+                                tooltip_text="Lights on/off")
+        self.power.connect("notify::active", self.on_change)
+        header.pack_start(self.power)
+        view.add_top_bar(header)
+
+        self.banner = Adw.Banner(button_label="Retry")
+        self.banner.connect("button-clicked", lambda *_: self.connect_device())
+        view.add_top_bar(self.banner)
+
+        page = Adw.PreferencesPage()
+        view.set_content(page)
+        self.set_content(view)
+
+        # Preview of the light strip
+        self.preview = Gtk.DrawingArea(content_height=110)
+        self.preview.set_draw_func(self.draw_preview)
+        frame = Gtk.Frame(child=self.preview, css_classes=["view"])
+        g = Adw.PreferencesGroup()
+        g.add(frame)
+        page.add(g)
+
+        # Mode selector
+        self.modes = Adw.ToggleGroup(homogeneous=True)
+        for name, label in MODES:
+            self.modes.add(Adw.Toggle(name=name, label=label))
+        self.modes.set_active_name(self.s["mode"])
+        self.modes.connect("notify::active-name", self.on_change)
+        g = Adw.PreferencesGroup(title="Mode")
+        g.add(self.modes)
+        self.monitor_hint = Gtk.Label(
+            label="The monitor is in control. Pick an Ambiglow mode, such "
+                  "as screen-following, from the monitor's own menu.",
+            wrap=True, xalign=0, margin_top=12, css_classes=["dim-label"])
+        g.add(self.monitor_hint)
+        page.add(g)
+
+        # Colors
+        self.colors_group = Adw.PreferencesGroup(title="Colors")
+        self.c_color = self.color_row("Color", "color")
+        self.c_start = self.color_row("Start", "grad_start")
+        self.c_end = self.color_row("End", "grad_end")
+        self.c_breathe = self.color_row("Color", "breathe")
+        page.add(self.colors_group)
+
+        # Adjustments
+        self.adjust_group = Adw.PreferencesGroup(title="Adjust")
+        self.brightness = self.slider_row("Brightness", 0, 100, 1,
+                                          self.s["brightness"], "%")
+        self.speed = self.slider_row("Speed", 0.2, 4, 0.1, self.s["speed"],
+                                     "×")
+        page.add(self.adjust_group)
+
+        self.connect("close-request", self.on_close)
+        self.connect_device()
+
+    # --- widgets ---
+
+    def color_row(self, title, key):
+        btn = Gtk.ColorDialogButton(
+            dialog=Gtk.ColorDialog(with_alpha=False),
+            rgba=hex_to_rgba(self.s[key]), valign=Gtk.Align.CENTER)
+        btn.connect("notify::rgba", self.on_change)
+        row = Adw.ActionRow(title=title, activatable_widget=btn)
+        row.add_suffix(btn)
+        self.colors_group.add(row)
+        btn.row = row
+        return btn
+
+    def slider_row(self, title, lo, hi, step, value, unit):
+        scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, lo, hi,
+                                         step)
+        scale.set_value(value)
+        scale.set_hexpand(False)
+        scale.set_draw_value(True)
+        scale.set_value_pos(Gtk.PositionType.RIGHT)
+        digits = 0 if step >= 1 else 1
+        scale.set_digits(digits)
+        scale.set_format_value_func(
+            lambda _s, v: f"{v:.{digits}f}{unit}")
+        scale.connect("value-changed", self.on_change)
+        row = Adw.ActionRow(title=title)
+        scale.set_size_request(260, -1)
+        row.add_suffix(scale)
+        self.adjust_group.add(row)
+        scale.row = row
+        return scale
+
+    # --- device ---
+
+    def connect_device(self):
+        if self.la:
+            self.la.close()
+        try:
+            self.la = ag.LampArray()
+            self.banner.set_revealed(False)
+        except ag.DeviceError as e:
+            self.la = None
+            self.banner.set_title(str(e))
+            self.banner.set_revealed(True)
+        self.apply()
+
+    def lamp_count(self):
+        return self.la.count if self.la else PREVIEW_LAMPS
+
+    def send(self, fn):
+        if not self.la:
+            return
+        try:
+            fn(self.la)
+        except OSError as e:
+            self.la.close()
+            self.la = None
+            self.banner.set_title(f"Lost connection to the monitor: {e}")
+            self.banner.set_revealed(True)
+
+    # --- state ---
+
+    def read_ui(self):
+        s = self.s
+        s["enabled"] = self.power.get_active()
+        s["mode"] = self.modes.get_active_name() or "color"
+        s["color"] = rgba_to_hex(self.c_color.get_rgba())
+        s["grad_start"] = rgba_to_hex(self.c_start.get_rgba())
+        s["grad_end"] = rgba_to_hex(self.c_end.get_rgba())
+        s["breathe"] = rgba_to_hex(self.c_breathe.get_rgba())
+        s["brightness"] = round(self.brightness.get_value())
+        s["speed"] = round(self.speed.get_value(), 1)
+
+    def update_visibility(self):
+        mode, on = self.s["mode"], self.s["enabled"]
+        self.monitor_hint.set_visible(mode == "monitor")
+        self.c_color.row.set_visible(mode == "color")
+        self.c_start.row.set_visible(mode == "gradient")
+        self.c_end.row.set_visible(mode == "gradient")
+        self.c_breathe.row.set_visible(mode == "breathe")
+        self.colors_group.set_visible(mode in ("color", "gradient",
+                                               "breathe"))
+        self.adjust_group.set_visible(mode != "monitor")
+        self.speed.row.set_visible(mode in ANIMATED)
+        for w in (self.modes, self.colors_group, self.adjust_group):
+            w.set_sensitive(on)
+
+    def on_change(self, *_):
+        self.read_ui()
+        save_settings(self.s)
+        self.apply()
+
+    def compute(self, t):
+        s, n = self.s, self.lamp_count()
+        k = s["brightness"] / 100
+        mode = s["mode"]
+        if mode == "color":
+            return [ag.scale(ag.parse_color(s["color"]), k)] * n
+        if mode == "gradient":
+            return ag.gradient([ag.parse_color(s["grad_start"]),
+                                ag.parse_color(s["grad_end"])], n, k)
+        if mode == "rainbow":
+            return ag.rainbow(n, t, s["speed"], k)
+        if mode == "breathe":
+            return ag.breathe(ag.parse_color(s["breathe"]), n, t,
+                              s["speed"], k)
+        return []
+
+    def apply(self):
+        self.update_visibility()
+        if self.timer:
+            GLib.source_remove(self.timer)
+            self.timer = None
+        s = self.s
+        if not s["enabled"]:
+            self.colors = [(0, 0, 0)] * self.lamp_count()
+            self.send(lambda la: (la.autonomous(False),
+                                  la.fill((0, 0, 0), 0)))
+        elif s["mode"] == "monitor":
+            self.colors = []
+            self.send(lambda la: la.autonomous(True))
+        else:
+            self.colors = self.compute(time.monotonic() - self.t0)
+            self.send(lambda la: (la.autonomous(False),
+                                  la.frame(self.colors)))
+            if s["mode"] in ANIMATED:
+                interval = 1 / 30
+                if self.la:
+                    interval = max(interval, self.la.min_interval)
+                self.timer = GLib.timeout_add(round(interval * 1000),
+                                              self.tick)
+        self.preview.queue_draw()
+
+    def tick(self):
+        self.colors = self.compute(time.monotonic() - self.t0)
+        self.send(lambda la: la.frame(self.colors))
+        self.preview.queue_draw()
+        return GLib.SOURCE_CONTINUE
+
+    def on_close(self, *_):
+        if self.timer:
+            GLib.source_remove(self.timer)
+        if self.la:
+            self.la.close()
+        return False
+
+    # --- preview ---
+
+    def draw_preview(self, area, cr, w, h):
+        cr.set_source_rgb(0.07, 0.07, 0.08)
+        cr.paint()
+        n = self.lamp_count()
+        mx, my = 28, h - 26
+        span = w - 2 * mx
+        if not self.colors:  # monitor mode: unknown colors
+            cr.set_source_rgba(1, 1, 1, 0.35)
+            cr.select_font_face("Sans")
+            cr.set_font_size(13)
+            text = "Controlled by monitor"
+            ext = cr.text_extents(text)
+            cr.move_to((w - ext.width) / 2, h / 2 + ext.height / 2)
+            cr.show_text(text)
+            return
+        import cairo
+        step = span / n
+        # soft glow
+        for i, (r, g, b) in enumerate(self.colors):
+            x = mx + step * (i + 0.5)
+            rad = max(step * 2.2, 36)
+            grad = cairo.RadialGradient(x, my, 0, x, my, rad)
+            grad.add_color_stop_rgba(0, r / 255, g / 255, b / 255, 0.45)
+            grad.add_color_stop_rgba(1, r / 255, g / 255, b / 255, 0)
+            cr.set_source(grad)
+            cr.arc(x, my, rad, 0, 2 * math.pi)
+            cr.fill()
+        # lamps
+        for i, (r, g, b) in enumerate(self.colors):
+            x = mx + step * i + step * 0.15
+            cr.set_source_rgb(r / 255, g / 255, b / 255)
+            self.round_rect(cr, x, my - 3, step * 0.7, 6, 3)
+            cr.fill()
+
+    @staticmethod
+    def round_rect(cr, x, y, w, h, r):
+        r = min(r, w / 2, h / 2)
+        cr.new_sub_path()
+        cr.arc(x + w - r, y + r, r, -math.pi / 2, 0)
+        cr.arc(x + w - r, y + h - r, r, 0, math.pi / 2)
+        cr.arc(x + r, y + h - r, r, math.pi / 2, math.pi)
+        cr.arc(x + r, y + r, r, math.pi, 3 * math.pi / 2)
+        cr.close_path()
+
+
+class App(Adw.Application):
+    def __init__(self):
+        super().__init__(application_id=APP_ID)
+
+    def do_activate(self):
+        win = self.get_active_window() or Window(self)
+        win.present()
+
+
+if __name__ == "__main__":
+    sys.exit(App().run(sys.argv))
