@@ -30,11 +30,22 @@ LAYOUTS = {
 
 
 def read_positions(la):
-    """[(x, y)] for every lamp of a connected LampArray."""
+    """[(x, y)] for every lamp of a connected LampArray.
+
+    The 27M2N8500's firmware stops accepting colour updates on a connection
+    after its lamp attributes have been read, so for that model the known
+    positions are used without asking. Other models are queried, and then
+    the connection is reopened and autonomous mode toggled, which made the
+    27M2N8500 accept updates again in testing.
+    """
+    if la.count == len(EVNIA_27M2N8500):
+        return list(EVNIA_27M2N8500)
     out = []
     for i in range(la.count):
         lamp = la.lamp(i)
         out.append((lamp["x_um"], lamp["y_um"]))
+    la.reopen()
+    la.autonomous(True)
     return out
 
 

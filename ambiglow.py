@@ -71,6 +71,10 @@ class LampArray:
     def close(self):
         os.close(self.fd)
 
+    def reopen(self):
+        os.close(self.fd)
+        self.fd = os.open(self.dev, os.O_RDWR)
+
     def get(self, rid):
         buf = bytearray(SIZES[rid])
         buf[0] = rid
