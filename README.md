@@ -42,7 +42,7 @@ The first time, your desktop asks which screen to share. Ambiglow remembers the 
 
 **Speed.** The lights update up to **50 times a second**. That's the monitor's own limit: it reports a 20 ms minimum update interval, and its lighting controller runs at USB full speed (12 Mbit/s), where a frame for 30 lamps takes 4 reports and about 12 ms.
 
-**Efficiency.** The compositor is asked for at most 50 frames per second as GPU (DMA-BUF) buffers. VA-API scales each frame to 256×144 on the GPU, and only that small image reaches the CPU. There, a summed-area table gives each lamp's average in four lookups. Device writes run on their own thread and send only the lamps that changed. Measured on a 360 Hz Evnia with a Radeon RX 7800 XT: 50 Hz at about 4% of one CPU core in total. If VA-API isn't available, it falls back to CPU scaling.
+**Efficiency.** The compositor is asked for at most 50 frames per second as GPU (DMA-BUF) buffers. VA-API scales each frame to a 256×144 NV12 image on the GPU, and only that small image reaches the CPU. (NV12 rather than RGBA: the AMD VA driver puts RGBA channels in the wrong order.) There, a summed-area table gives each lamp's average in four lookups. Device writes run on their own thread and send only the lamps that changed. Measured on a 360 Hz Evnia with a Radeon RX 7800 XT: 50 Hz at about 4% of one CPU core in total. If VA-API isn't available, it falls back to CPU scaling.
 
 ### Lamp layout
 

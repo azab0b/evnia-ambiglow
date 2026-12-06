@@ -492,9 +492,8 @@ class Window(Adw.ApplicationWindow):
             self.s["params"].setdefault(eid, {})[p.key] = v
             self.queue_save()
             if self.engine is not None:
-                if not self.engine.update({p.key: v}):
-                    self.stop_engine()
-                    self.apply()
+                self.engine.update({p.key: v})
+                self.update_engine_status()
                 return
             if self.effect is None or not hasattr(self.effect, "update"):
                 self.restart_effect()
@@ -729,10 +728,7 @@ class Window(Adw.ApplicationWindow):
             self.redraw()
 
         def status(mode):
-            label = {"va-dmabuf": "GPU, zero-copy", "va": "GPU",
-                     "cpu": "CPU"}.get(mode, mode)
-            self.engine_status = f"{self.engine.params['rate']} Hz · {label}"
-            self.redraw()
+            self.update_engine_status()
 
         try:
             self.engine = reactive.ReactiveEngine(
@@ -744,6 +740,14 @@ class Window(Adw.ApplicationWindow):
         except Exception as e:  # missing numpy/GStreamer etc.
             self.engine = None
             error(f"Screen sync unavailable: {e}")
+
+    def update_engine_status(self):
+        if self.engine is None or self.engine.mode is None:
+            return
+        label = {"va-dmabuf": "GPU, zero-copy", "va": "GPU",
+                 "cpu": "CPU"}.get(self.engine.mode, self.engine.mode)
+        self.engine_status = f"{self.engine.params['rate']} Hz · {label}"
+        self.redraw()
 
     def stop_engine(self):
         if self.engine is not None:

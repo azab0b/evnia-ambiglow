@@ -3,8 +3,10 @@
 Capture goes through the xdg-desktop-portal ScreenCast API (works on KDE and
 GNOME Wayland; the user picks a monitor once and the choice is remembered
 with a restore token). The compositor is asked for at most `fps` frames per
-second as DMA-BUF GPU buffers, VA-API scales each frame to 256x144 on the
-GPU, and only that small image is copied to the CPU, where numpy averages
+second as DMA-BUF GPU buffers, VA-API scales each frame to 256x144 NV12 on
+the GPU, and only that small image is copied to the CPU (NV12 rather than
+RGBA because radeonsi's VA RGBA output puts the channels in the wrong
+order), where numpy averages
 one screen region per lamp. Measured on a 360 Hz monitor with a Radeon
 RX 7800 XT: 50 fps at about 1% of one CPU core.
 
@@ -29,6 +31,7 @@ PORTAL_PATH = "/org/freedesktop/portal/desktop"
 SCREENCAST = "org.freedesktop.portal.ScreenCast"
 SMALL = (256, 144)     # size of the image handed to numpy
 MODES = ("va-dmabuf", "va", "cpu")
+MAX_FPS = 50           # what the compositor is asked for; fps limits below
 SOURCE_MONITOR = 1
 CURSOR_HIDDEN = 1
 PERSIST_PERMANENT = 2
@@ -158,6 +161,7 @@ class ScreenCapture:
         self.stopped = False
         self.gpu = None
         self.mode = None
+        self._retried = False
 
     # ---------- portal ----------
 
@@ -177,6 +181,13 @@ class ScreenCapture:
             self._subs.remove(sub)
             code, results = params.unpack()
             if self.stopped:
+                return
+            if code == 2 and self.restore_token and not self._retried:
+                # a stale or already-used restore token: ask again once
+                self._retried = True
+                self.restore_token = None
+                self._close_session()
+                self.start()
                 return
             if code != 0:
                 self._fail("Screen capture was cancelled." if code == 1
@@ -255,11 +266,13 @@ class ScreenCapture:
         sink = (f"video/x-raw,format=RGBA,width={w},height={h} ! "
                 "appsink name=sink emit-signals=true max-buffers=1 drop=true "
                 "sync=false")
+        va = (f"vapostproc ! video/x-raw,format=NV12,width={w},height={h} ! "
+              "videoconvert ! ")
         if mode == "va-dmabuf":
             return (src + f"video/x-raw(memory:DMABuf),max-framerate="
-                    f"{self.fps}/1 ! vapostproc ! " + sink)
+                    f"{MAX_FPS}/1 ! " + va + sink)
         if mode == "va":
-            return src + "vapostproc ! " + sink
+            return src + va + sink
         return src + "videoscale ! videoconvert ! " + sink
 
     def _build_pipeline(self, node, size, modes=MODES):
@@ -290,8 +303,9 @@ class ScreenCapture:
                    "pipeline; is gst-plugin-pipewire installed?)")
 
     def _rate_limit(self, _pad, _info):
-        """Drop frames beyond fps right at the source (cheap safety net when
-        the compositor ignores the requested max framerate)."""
+        """Drop frames beyond self.fps right at the source. This is how the
+        update rate is set (it can change live), and a safety net when the
+        compositor ignores the requested max framerate."""
         now = time.monotonic()
         if now - self._last_pass < 0.95 / self.fps:
             return Gst.PadProbeReturn.DROP
@@ -335,6 +349,13 @@ class ScreenCapture:
         if self.on_error:
             self.on_error(message)
 
+    def _close_session(self):
+        if self.session:
+            self.bus.call(PORTAL, self.session,
+                          "org.freedesktop.portal.Session", "Close", None,
+                          None, Gio.DBusCallFlags.NONE, -1, None, None)
+            self.session = None
+
     def stop(self):
         if self.stopped:
             return
@@ -345,11 +366,7 @@ class ScreenCapture:
         if self.pipeline:
             self.pipeline.set_state(Gst.State.NULL)
             self.pipeline = None
-        if self.session:
-            self.bus.call(PORTAL, self.session,
-                          "org.freedesktop.portal.Session", "Close", None,
-                          None, Gio.DBusCallFlags.NONE, -1, None, None)
-            self.session = None
+        self._close_session()
         if self.fd is not None:
             try:
                 os.close(self.fd)

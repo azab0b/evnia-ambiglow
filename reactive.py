@@ -77,11 +77,9 @@ class ReactiveEngine:
         self.capture.stop()
 
     def update(self, params):
-        """Returns False if the change needs a restart (rate)."""
-        old_rate = int(self.params["rate"])
+        """Apply changed settings live. Returns True (no restart needed)."""
         self.params.update(params)
-        if int(self.params["rate"]) != old_rate:
-            return False
+        self.capture.fps = int(self.params["rate"])
         self.sampler.configure(**self._sampler_args())
         return True
 
