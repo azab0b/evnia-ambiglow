@@ -50,6 +50,12 @@ The 27M2N8500's lamps aren't one strip: there's a bar of 5 on each side edge, a 
 
 The 27M2N8500's firmware stops accepting colour updates on a connection after its lamp positions have been read, so the app uses the stored positions for this model instead of asking.
 
+Other firmware details the app works around:
+
+- Per-lamp (multi-update) reports must use intensity 1. The lamps report a single intensity level, and reports with a higher value are silently dropped. Whole-strip range updates accept 255.
+- Changed lamps are sent as whole, contiguous blocks of 8. The firmware has been seen ignoring reports with scattered lamp ids.
+- A frame is occasionally dropped without any error. So the last frame is re-sent in full once a stream goes quiet, and a full frame goes out twice a second while streaming.
+
 ## CLI
 
 ```sh

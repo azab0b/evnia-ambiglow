@@ -114,9 +114,13 @@ class LampArray:
                                       self.count - 1, r, g, b, intensity))
         self._last = None
 
-    def frame(self, colors, intensity=255, force=False):
+    def frame(self, colors, intensity=1, force=False):
         """colors: list of (r, g, b), one per lamp id, or one per strip
         position when self.path is set.
+
+        intensity must not exceed the lamps' intensity level count. The Evnia
+        reports 1 level and silently drops multi-update reports with a higher
+        value (range updates accept 255, so fill() is unaffected).
 
         Only lamps whose colour changed since the last frame are sent, packed
         8 to a report (each report costs ~3 ms on the 12 Mbit/s bus). The
@@ -129,21 +133,25 @@ class LampArray:
                 placed[lamp_id] = colors[k]
             colors = placed
         colors = [tuple(c) for c in colors]
+        n = len(colors)
         last = getattr(self, "_last", None)
-        if force or last is None or len(last) != len(colors):
-            changed = list(range(len(colors)))
+        if force or last is None or len(last) != n:
+            blocks = list(range(0, n, MULTI_MAX))
         else:
-            changed = [i for i, c in enumerate(colors) if c != last[i]]
+            # whole contiguous blocks of 8 lamps: the firmware has been seen
+            # ignoring reports with scattered lamp ids
+            blocks = [b for b in range(0, n, MULTI_MAX)
+                      if colors[b:b + MULTI_MAX] != last[b:b + MULTI_MAX]]
         self._last = colors
-        for start in range(0, len(changed), MULTI_MAX):
-            ids = changed[start:start + MULTI_MAX]
-            final = start + MULTI_MAX >= len(changed)
+        for k, b in enumerate(blocks):
+            ids = list(range(b, min(n, b + MULTI_MAX)))
+            final = k == len(blocks) - 1
             rgbi = b"".join(bytes((*colors[i], intensity)) for i in ids)
             payload = (bytes([len(ids), UPDATE_COMPLETE if final else 0])
                        + struct.pack("<8H", *(ids + [0] * (MULTI_MAX - len(ids))))
                        + rgbi)
             self.set(R_MULTI, payload)
-        return (len(changed) + MULTI_MAX - 1) // MULTI_MAX
+        return len(blocks)
 
 
 class FrameSender:
@@ -185,29 +193,58 @@ class FrameSender:
         self._thread.join(timeout)
         self.la.close()
 
+    # The firmware occasionally drops a frame without any error. Because
+    # frames are diffed, a dropped frame would leave lamps stale, so the last
+    # frame is re-sent in full once the stream goes quiet, and a full frame
+    # goes out regularly while streaming.
+    SETTLE = 0.15
+    REFRESH = 0.5
+
     def _run(self):
         next_ok = 0.0
+        last_full = 0.0
+        settle_at = None  # when to re-send the last frame in full
+        shown = None
         while True:
             with self._cv:
                 while not (self._stop or self._calls or self._frame):
-                    self._cv.wait()
+                    if settle_at is None:
+                        self._cv.wait()
+                        continue
+                    wait = settle_at - time.monotonic()
+                    if wait <= 0:
+                        break
+                    self._cv.wait(wait)
                 if self._stop:
                     return
                 calls, self._calls = self._calls, []
                 frame = None
+                force = False
                 if not calls:
-                    wait = next_ok - time.monotonic()
+                    now = time.monotonic()
+                    wait = next_ok - now
                     if wait > 0:
                         self._cv.wait(wait)
                         continue
-                    frame, self._frame = self._frame, None
+                    if self._frame:
+                        frame, self._frame = self._frame, None
+                        force = now - last_full >= self.REFRESH
+                    elif settle_at is not None and shown is not None:
+                        frame, force = shown, True
             try:
                 for fn in calls:
                     fn(self.la)
+                if calls:
+                    settle_at = shown = None
                 if frame is not None:
-                    next_ok = time.monotonic() + self.la.min_interval
-                    self.la.frame(frame)
-            except OSError as e:
+                    now = time.monotonic()
+                    next_ok = now + self.la.min_interval
+                    self.la.frame(frame, force=force)
+                    if force:
+                        last_full = now
+                    settle_at = None if force else now + self.SETTLE
+                    shown = frame
+            except Exception as e:  # noqa: BLE001 - never die silently
                 if self.on_error:
                     self.on_error(e)
                 return
