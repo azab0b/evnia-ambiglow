@@ -63,6 +63,7 @@ class LampArray:
             raise DeviceError(f"No permission for {dev}. Install the udev "
                               "rule (see README) and replug/reboot.")
         self.dev = dev
+        self.path = None  # optional strip index -> lamp id map (lamplayout)
         a = self.attributes()
         self.count = a["lamp_count"]
         self.min_interval = a["min_update_interval_us"] / 1e6
@@ -106,7 +107,13 @@ class LampArray:
                                       self.count - 1, r, g, b, intensity))
 
     def frame(self, colors, intensity=255):
-        """colors: list of (r, g, b), one per lamp id."""
+        """colors: list of (r, g, b), one per lamp id, or one per strip
+        position when self.path is set."""
+        if self.path:
+            placed = [(0, 0, 0)] * len(self.path)
+            for k, lamp_id in enumerate(self.path):
+                placed[lamp_id] = colors[k]
+            colors = placed
         n = len(colors)
         for start in range(0, n, MULTI_MAX):
             chunk = colors[start:start + MULTI_MAX]

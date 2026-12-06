@@ -20,9 +20,20 @@ sudo udevadm control --reload && sudo udevadm trigger
 
 ## GUI
 
-Run **Ambiglow** from the app menu, or run `evnia-ambiglow-gui`. It has a power switch, a live preview of the strip, and these modes: Monitor (the monitor's own menu modes), Color, Gradient, Rainbow and Breathe, with brightness and speed sliders. Settings are saved to `~/.config/evnia-ambiglow/settings.json` and restored the next time it starts.
+Run **Ambiglow** from the app menu, or run `evnia-ambiglow-gui`.
 
-Static modes stay set after you close the app. Rainbow and Breathe animate only while the app is running.
+- The preview shows the back of the monitor with each of the 30 lamps where it really sits, glowing live.
+- Browse the effects by category or search them. Each effect's own settings (colours, palette, speed and so on) appear in the Adjust panel next to brightness.
+- **Light path** sets how effects travel across the lamps: around the edge, left to right, top to bottom, mirrored from the centre, or raw lamp order.
+- **Let monitor control lights** hands control back to the monitor's own menu modes, such as screen-following.
+- **Keep effects running** keeps animations going after you close the window, using a small background process. Opening the app again takes over from it.
+- **Restore at login** applies your settings when you sign in.
+
+Settings are saved to `~/.config/evnia-ambiglow/settings.json`.
+
+### Lamp layout
+
+The 27M2N8500's lamps aren't one strip: there's a bar of 5 on each side edge, a row of 8 across the top and a column of 12 down the centre, and their ids jump between these groups. Effects render a 1D strip, and the light path maps it onto the physical lamps using the positions the monitor reports (`evnia-ambiglow info`).
 
 ## CLI
 
@@ -34,4 +45,12 @@ evnia-ambiglow rainbow --speed 2        # animated; runs until Ctrl+C
 evnia-ambiglow breathe purple
 evnia-ambiglow off
 evnia-ambiglow auto                     # give control back to the monitor's menu modes
+evnia-ambiglow --layout mirror rainbow  # light path: around (default), horizontal, vertical, mirror, id
+evnia-ambiglow effects                  # list all effects, scenes, parameters and palettes
+evnia-ambiglow effect aurora speed=0.5  # run an effect; key=value sets its parameters
+evnia-ambiglow effect fire palette=lava origin=center --fps 60
+evnia-ambiglow effect scene-sunset layout=mirror   # static scenes are sent once
+evnia-ambiglow effect ocean --preview   # show it in the terminal instead (no device needed)
 ```
+
+The effects live in `effects.py`: over 40 animated effects (Classic, Ambient, Nature, Energetic) and 22 static scenes, all in plain Python.

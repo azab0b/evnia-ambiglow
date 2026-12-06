@@ -6,6 +6,8 @@ import sys
 import time
 
 import ambiglow as ag
+import effects as fx
+import lamplayout
 
 
 def color_arg(s):
@@ -29,11 +31,70 @@ def run_effect(la, fn, fps):
         pass
 
 
+def list_effects():
+    for cat, classes in fx.by_category().items():
+        print(f"{cat}:")
+        for c in classes:
+            tag = "" if c.animated else " (static)"
+            print(f"  {c.id:20s} {c.description}{tag}")
+            for p in c.params:
+                if p.kind == "choice":
+                    rng = "|".join(p.choices)
+                elif p.kind in ("float", "int"):
+                    rng = f"{p.min:g}-{p.max:g}"
+                else:
+                    rng = p.kind
+                print(f"  {'':20s}   {p.key}={p.default}  [{rng}]")
+        print()
+    print("Palettes (for palette=...):")
+    print("  " + ", ".join(fx.PALETTES))
+
+
+def parse_effect(eid, pairs):
+    if eid not in fx.EFFECTS:
+        sys.exit(f"unknown effect {eid!r}; see 'evnia-ambiglow effects'")
+    keys = {p.key for p in fx.EFFECTS[eid].params}
+    params = {}
+    for kv in pairs:
+        key, sep, val = kv.partition("=")
+        if not sep or key not in keys:
+            sys.exit(f"bad parameter {kv!r}; {eid} takes: "
+                     + (", ".join(sorted(keys)) or "nothing"))
+        params[key] = val
+    try:
+        return fx.create(eid, 1, params).p   # validate early
+    except ValueError as e:
+        sys.exit(str(e))
+
+
+def preview(effect, fps):
+    """Render the effect as a truecolor bar in the terminal (no device)."""
+    out = sys.stdout
+    t0 = last = time.monotonic()
+    try:
+        while True:
+            now = time.monotonic()
+            cols = effect.render(now - t0, now - last)
+            last = now
+            out.write("\r" + "".join(f"\x1b[48;2;{r};{g};{b}m " for r, g, b
+                                     in cols) + "\x1b[0m")
+            out.flush()
+            if not effect.animated:
+                break
+            time.sleep(1.0 / fps)
+    except (KeyboardInterrupt, BrokenPipeError):
+        return
+    out.write("\n")
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--device", help="hidraw node (auto-detected)")
     p.add_argument("-b", "--brightness", type=float, default=100,
                    help="brightness 0-100 (default 100)")
+    p.add_argument("--layout", choices=list(lamplayout.LAYOUTS),
+                   default="around", help="how effects travel across the "
+                   "lamps (default: around the edge)")
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("info", help="show lamp array details")
     sub.add_parser("auto", help="hand control back to the monitor (OSD modes)")
@@ -50,13 +111,34 @@ def main():
         if name == "breathe":
             e.add_argument("color", type=color_arg, nargs="?",
                            default=(255, 255, 255))
+    sub.add_parser("effects", help="list effects, their parameters and "
+                   "palettes")
+    e = sub.add_parser("effect", help="run an effect: effect <id> "
+                       "[key=value ...] (animated ones run until Ctrl+C)")
+    e.add_argument("id")
+    e.add_argument("params", nargs="*", metavar="key=value")
+    e.add_argument("--fps", type=float, default=30)
+    e.add_argument("--preview", type=int, metavar="LAMPS", nargs="?",
+                   const=40, help="show in the terminal instead of the "
+                   "device (default 40 lamps)")
     a = p.parse_args()
+
+    if a.cmd == "effects":
+        list_effects()
+        return
+    if a.cmd == "effect":
+        params = parse_effect(a.id, a.params)
+        if a.preview:
+            preview(fx.create(a.id, a.preview, params), a.fps)
+            return
 
     try:
         la = ag.LampArray(a.device)
     except ag.DeviceError as e:
         sys.exit(str(e))
     k = max(0.0, min(100.0, a.brightness)) / 100
+    if a.cmd != "info" and a.layout != "id":
+        la.path = lamplayout.order(lamplayout.read_positions(la), a.layout)
 
     if a.cmd == "info":
         print(f"device: {la.dev}")
@@ -83,6 +165,18 @@ def main():
     elif a.cmd == "breathe":
         run_effect(la, lambda t: ag.breathe(a.color, la.count, t, a.speed, k),
                    a.fps)
+    elif a.cmd == "effect":
+        effect = fx.create(a.id, la.count, params)
+        if not effect.animated:
+            la.autonomous(False)
+            la.frame([ag.scale(c, k) for c in effect.render(0.0, 0.0)])
+            return
+        last = [0.0]
+
+        def frame(t):
+            dt, last[0] = t - last[0], t
+            return [ag.scale(c, k) for c in effect.render(t, dt)]
+        run_effect(la, frame, a.fps)
 
 
 if __name__ == "__main__":

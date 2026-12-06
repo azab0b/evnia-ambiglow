@@ -1,52 +1,81 @@
 #!/usr/bin/env python3
-"""GTK4/libadwaita control panel for Philips Evnia Ambiglow."""
-import json
+"""Ambiglow: GTK4/libadwaita control panel for Philips Evnia Ambiglow lights.
+
+  evnia-ambiglow-gui            open the window
+  evnia-ambiglow-gui --restore  headless: apply saved settings (used at login
+                                and to keep effects running after closing)
+"""
 import math
-import os
 import sys
 import time
 
-import gi
+if "--restore" in sys.argv[1:]:
+    import ambiglow_runner
+    ambiglow_runner.restore()
+    sys.exit(0)
+
+import gi  # noqa: E402
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
+gi.require_version("Pango", "1.0")
+gi.require_version("PangoCairo", "1.0")
 gi.require_foreign("cairo")
-from gi.repository import Adw, Gdk, GLib, Gtk  # noqa: E402
+import cairo  # noqa: E402
+from gi.repository import Adw, Gdk, GLib, Gtk, Pango, PangoCairo  # noqa: E402
 
 import ambiglow as ag  # noqa: E402
+import ambiglow_runner as run  # noqa: E402
+import effects as fx  # noqa: E402
+import lamplayout  # noqa: E402
 
 APP_ID = "io.github.azab0b.EvniaAmbiglow"
-CONFIG = os.path.join(GLib.get_user_config_dir(), "evnia-ambiglow",
-                      "settings.json")
-DEFAULTS = dict(enabled=True, mode="color", color="#ff8c3c",
-                grad_start="#ff0060", grad_end="#3060ff", breathe="#8000ff",
-                brightness=80, speed=1.0)
-MODES = [("monitor", "Monitor"), ("color", "Color"), ("gradient", "Gradient"),
-         ("rainbow", "Rainbow"), ("breathe", "Breathe")]
-ANIMATED = {"rainbow", "breathe"}
-PREVIEW_LAMPS = 24  # used for the preview when no device is connected
+ACCENT = "#9db1ff"
+TINTS = ["#9db1ff", "#ff8a3c", "#ff3d7f", "#00e5c0", "#b26bff", "#ffffff"]
+
+CSS = """
+window.ambiglow, window.ambiglow headerbar {
+  background-color: #0b0c10; color: #eef0f5;
+}
+window.ambiglow headerbar { box-shadow: none; }
+.hero { border-radius: 24px; border: 1px solid alpha(white, 0.07); }
+.dim { color: #9aa0ad; }
+.title-xl { font-size: 20px; font-weight: 600; }
+.section-title { font-size: 16px; font-weight: 600; }
+.pill {
+  border-radius: 999px; min-height: 36px; padding: 0 16px;
+  background: transparent; border: 1px solid alpha(white, 0.14);
+  color: #cfd3dc; font-weight: 500; box-shadow: none;
+}
+.pill:hover { background: alpha(white, 0.06); }
+.pill:checked { background: #eef0f5; color: #0b0c10; border-color: #eef0f5; }
+.power { min-height: 40px; padding: 0 18px 0 14px; }
+.power:checked { background: alpha(#9db1ff, 0.16); color: #eef0f5;
+  border-color: alpha(#9db1ff, 0.6); }
+.effect-card {
+  border-radius: 16px; padding: 12px; background: alpha(white, 0.03);
+  border: 1px solid alpha(white, 0.08); box-shadow: none;
+}
+.effect-card:hover { background: alpha(white, 0.06); }
+.effect-card.selected { border-color: #9db1ff; background: alpha(#9db1ff, 0.10); }
+.card-name { font-weight: 600; font-size: 15px; }
+.card-cat { font-size: 12px; color: #9aa0ad; }
+.panel {
+  border-radius: 20px; padding: 20px; background: alpha(white, 0.035);
+  border: 1px solid alpha(white, 0.08);
+}
+.panel scale highlight, .panel scale slider { background: #9db1ff; }
+.panel scale slider { border: none; min-width: 18px; min-height: 18px; }
+.tint { min-width: 32px; min-height: 32px; padding: 0; border-radius: 999px;
+  border: 2px solid transparent; }
+.tint.selected { border-color: #eef0f5; }
+.sep { background: alpha(white, 0.08); min-height: 1px; }
+searchentry { border-radius: 999px; min-height: 36px; background: alpha(white, 0.05); }
+flowboxchild { padding: 0; background: none; }
+""" + "".join(f".tint-{i} {{ background: {t}; }}\n" for i, t in enumerate(TINTS))
 
 
-def load_settings():
-    s = dict(DEFAULTS)
-    try:
-        with open(CONFIG) as f:
-            s.update({k: v for k, v in json.load(f).items() if k in DEFAULTS})
-    except (OSError, ValueError):
-        pass
-    return s
-
-
-def save_settings(s):
-    os.makedirs(os.path.dirname(CONFIG), exist_ok=True)
-    tmp = CONFIG + ".tmp"
-    with open(tmp, "w") as f:
-        json.dump(s, f, indent=2)
-    os.replace(tmp, CONFIG)
-
-
-def rgba_to_hex(rgba):
-    return ag.to_hex([round(c * 255) for c in (rgba.red, rgba.green,
-                                                rgba.blue)])
+def rgb01(c):
+    return c[0] / 255, c[1] / 255, c[2] / 255
 
 
 def hex_to_rgba(h):
@@ -55,123 +84,470 @@ def hex_to_rgba(h):
     return rgba
 
 
+def rgba_to_hex(rgba):
+    return ag.to_hex([round(v * 255) for v in (rgba.red, rgba.green,
+                                                rgba.blue)])
+
+
+def rounded(cr, x, y, w, h, r):
+    r = min(r, w / 2, h / 2)
+    cr.new_sub_path()
+    cr.arc(x + w - r, y + r, r, -math.pi / 2, 0)
+    cr.arc(x + w - r, y + h - r, r, 0, math.pi / 2)
+    cr.arc(x + r, y + h - r, r, math.pi / 2, math.pi)
+    cr.arc(x + r, y + r, r, math.pi, 3 * math.pi / 2)
+    cr.close_path()
+
+
+def draw_text(cr, text, x, y, size, weight=Pango.Weight.NORMAL,
+              color=(0.93, 0.94, 0.96), spacing=0, width=None):
+    layout = PangoCairo.create_layout(cr)
+    desc = Pango.FontDescription.from_string("Inter, Cantarell, sans-serif")
+    desc.set_absolute_size(size * Pango.SCALE)
+    desc.set_weight(weight)
+    layout.set_font_description(desc)
+    if spacing:
+        attrs = Pango.AttrList()
+        attrs.insert(Pango.attr_letter_spacing_new(int(spacing * Pango.SCALE)))
+        layout.set_attributes(attrs)
+    if width:
+        layout.set_width(int(width * Pango.SCALE))
+        layout.set_ellipsize(Pango.EllipsizeMode.END)
+    layout.set_text(text, -1)
+    cr.set_source_rgb(*color)
+    cr.move_to(x, y)
+    PangoCairo.show_layout(cr, layout)
+    return layout.get_pixel_size()
+
+
+def swatch_colors(effect_id, n=24):
+    """A representative still of an effect for its card."""
+    try:
+        e = fx.create(effect_id, n)
+        cols = None
+        frames = 24 if e.animated else 1
+        for i in range(frames):
+            cols = e.render(1.0 + i / 12, 1 / 12 if i else 0.0)
+        return cols
+    except Exception:  # never let one bad effect break the window
+        return [(40, 40, 48)] * n
+
+
+class Hero(Gtk.DrawingArea):
+    def __init__(self, win):
+        super().__init__(content_height=320, hexpand=True)
+        self.win = win
+        self.set_draw_func(self.draw)
+
+    def draw(self, _a, cr, w, h):
+        win = self.win
+        bg = cairo.RadialGradient(w / 2, 0, 0, w / 2, 0, max(w, h) * 0.9)
+        bg.add_color_stop_rgb(0, 0.082, 0.090, 0.122)
+        bg.add_color_stop_rgb(0.7, 0.043, 0.047, 0.063)
+        cr.set_source(bg)
+        cr.paint()
+
+        cols = win.colors  # per physical lamp
+        bw, bh = win.bounds
+        aspect = bw / bh
+        pad = 32
+        sh = min(h - 70, (w * 0.56) / aspect)
+        sw = sh * aspect
+        sx, sy = w - sw - pad - 16, (h - sh) / 2
+        pts = [(sx + x / bw * sw, sy + y / bh * sh) for x, y in win.positions]
+
+        # light spilling around the monitor
+        if cols and any(any(c) for c in cols):
+            rad = sh * 0.42
+            for (x, y), c in zip(pts, cols):
+                r, g, b = rgb01(c)
+                glow = cairo.RadialGradient(x, y, 0, x, y, rad)
+                glow.add_color_stop_rgba(0, r, g, b, 0.30)
+                glow.add_color_stop_rgba(1, r, g, b, 0)
+                cr.set_source(glow)
+                cr.arc(x, y, rad, 0, 2 * math.pi)
+                cr.fill()
+
+        # the back of the monitor
+        rounded(cr, sx, sy, sw, sh, 14)
+        body = cairo.LinearGradient(0, sy, 0, sy + sh)
+        body.add_color_stop_rgba(0, 0.102, 0.110, 0.137, 0.92)
+        body.add_color_stop_rgba(1, 0.063, 0.067, 0.086, 0.92)
+        cr.set_source(body)
+        cr.fill_preserve()
+        cr.set_source_rgba(1, 1, 1, 0.08)
+        cr.set_line_width(1)
+        cr.stroke()
+
+        # the lamps themselves
+        for (x, y), c in zip(pts, cols or []):
+            r, g, b = rgb01(c)
+            halo = cairo.RadialGradient(x, y, 0, x, y, 16)
+            halo.add_color_stop_rgba(0, r, g, b, 0.7)
+            halo.add_color_stop_rgba(1, r, g, b, 0)
+            cr.set_source(halo)
+            cr.arc(x, y, 16, 0, 2 * math.pi)
+            cr.fill()
+        for i, (x, y) in enumerate(pts):
+            if cols:
+                cr.set_source_rgb(*rgb01(cols[i]))
+            else:
+                cr.set_source_rgba(1, 1, 1, 0.12)
+            cr.arc(x, y, 4, 0, 2 * math.pi)
+            cr.fill()
+
+        dim = (0.60, 0.63, 0.68)
+        name, desc, label = win.hero_text()
+        tw = max(120, sx - 2 * pad)
+        ty = h / 2 - 52
+        draw_text(cr, label.upper(), pad, ty, 12, color=dim, spacing=1.4)
+        draw_text(cr, name, pad, ty + 18, 30, Pango.Weight.SEMIBOLD, width=tw)
+        draw_text(cr, desc, pad, ty + 62, 14, color=(0.72, 0.74, 0.78),
+                  width=tw)
+        draw_text(cr, win.hero_info(), pad, ty + 88, 13, color=dim, width=tw)
+
+
+class EffectCard(Gtk.Button):
+    def __init__(self, win, cls):
+        super().__init__(css_classes=["effect-card"],
+                         tooltip_text=cls.description)
+        self.cls = cls
+        self.cols = None
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        self.sw = Gtk.DrawingArea(content_height=44, hexpand=True)
+        self.sw.set_draw_func(self.draw)
+        box.append(self.sw)
+        name = Gtk.Label(label=cls.name, xalign=0, css_classes=["card-name"],
+                         ellipsize=Pango.EllipsizeMode.END)
+        cat = Gtk.Label(label=cls.category, xalign=0, css_classes=["card-cat"])
+        box.append(name)
+        box.append(cat)
+        self.set_child(box)
+        self.set_size_request(176, -1)
+        self.connect("clicked", lambda *_: win.select_effect(cls.id))
+        GLib.idle_add(self.load_swatch)
+
+    def load_swatch(self):
+        self.cols = swatch_colors(self.cls.id)
+        self.sw.queue_draw()
+        return False
+
+    def draw(self, _a, cr, w, h):
+        rounded(cr, 0, 0, w, h, 10)
+        if not self.cols:
+            cr.set_source_rgba(1, 1, 1, 0.05)
+            cr.fill()
+            return
+        n = len(self.cols)
+        grad = cairo.LinearGradient(0, 0, w, 0)
+        for i, c in enumerate(self.cols):
+            grad.add_color_stop_rgb(i / max(1, n - 1), *rgb01(c))
+        cr.set_source(grad)
+        cr.fill()
+
+
 class Window(Adw.ApplicationWindow):
     def __init__(self, app):
-        super().__init__(application=app, title="Ambiglow")
-        self.set_default_size(520, 640)
-        self.s = load_settings()
+        super().__init__(application=app, title="Ambiglow",
+                         css_classes=["ambiglow"])
+        self.set_default_size(1180, 900)
+        run.stop_background()
+        self.s = run.load()
         self.la = None
+        self.effect = None
         self.colors = []
         self.timer = None
-        self.t0 = time.monotonic()
+        self.t0 = self.last = time.monotonic()
+        self.save_id = None
+        self.cards = {}
+        self.param_widgets = []
+        self.positions = lamplayout.EVNIA_27M2N8500
+        self.bounds = lamplayout.DEFAULT_BOUNDS
+        self.path = lamplayout.order(self.positions, self.s["layout"])
 
         view = Adw.ToolbarView()
-        header = Adw.HeaderBar()
-        self.power = Gtk.Switch(active=self.s["enabled"],
-                                valign=Gtk.Align.CENTER,
-                                tooltip_text="Lights on/off")
-        self.power.connect("notify::active", self.on_change)
-        header.pack_start(self.power)
-        view.add_top_bar(header)
-
+        view.add_top_bar(self.build_header())
         self.banner = Adw.Banner(button_label="Retry")
         self.banner.connect("button-clicked", lambda *_: self.connect_device())
         view.add_top_bar(self.banner)
 
-        page = Adw.PreferencesPage()
-        view.set_content(page)
+        scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER)
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=20,
+                       margin_start=20, margin_end=20, margin_bottom=20,
+                       margin_top=4)
+        clamp = Adw.Clamp(maximum_size=1240, child=page)
+        scroll.set_child(clamp)
+        view.set_content(scroll)
         self.set_content(view)
 
-        # Preview of the light strip
-        self.preview = Gtk.DrawingArea(content_height=110)
-        self.preview.set_draw_func(self.draw_preview)
-        frame = Gtk.Frame(child=self.preview, css_classes=["view"])
-        g = Adw.PreferencesGroup()
-        g.add(frame)
-        page.add(g)
+        heroframe = Gtk.Box(css_classes=["hero"],
+                            overflow=Gtk.Overflow.HIDDEN)
+        self.hero = Hero(self)
+        heroframe.append(self.hero)
+        page.append(heroframe)
 
-        # Mode selector
-        self.modes = Adw.ToggleGroup(homogeneous=True)
-        for name, label in MODES:
-            self.modes.add(Adw.Toggle(name=name, label=label))
-        self.modes.set_active_name(self.s["mode"])
-        self.modes.connect("notify::active-name", self.on_change)
-        g = Adw.PreferencesGroup(title="Mode")
-        g.add(self.modes)
-        self.monitor_hint = Gtk.Label(
-            label="The monitor is in control. Pick an Ambiglow mode, such "
-                  "as screen-following, from the monitor's own menu.",
-            wrap=True, xalign=0, margin_top=12, css_classes=["dim-label"])
-        g.add(self.monitor_hint)
-        page.add(g)
+        self.body = Gtk.Box(spacing=20)
+        page.append(self.body)
+        self.body.append(self.build_effects())
+        self.body.append(self.build_panel())
 
-        # Colors
-        self.colors_group = Adw.PreferencesGroup(title="Colors")
-        self.c_color = self.color_row("Color", "color")
-        self.c_start = self.color_row("Start", "grad_start")
-        self.c_end = self.color_row("End", "grad_end")
-        self.c_breathe = self.color_row("Color", "breathe")
-        page.add(self.colors_group)
-
-        # Adjustments
-        self.adjust_group = Adw.PreferencesGroup(title="Adjust")
-        self.brightness = self.slider_row("Brightness", 0, 100, 1,
-                                          self.s["brightness"], "%")
-        self.speed = self.slider_row("Speed", 0.2, 4, 0.1, self.s["speed"],
-                                     "×")
-        page.add(self.adjust_group)
+        bp = Adw.Breakpoint.new(Adw.BreakpointCondition.parse(
+            "max-width: 880sp"))
+        bp.add_setter(self.body, "orientation", Gtk.Orientation.VERTICAL)
+        bp.add_setter(self.panel, "width-request", -1)
+        self.add_breakpoint(bp)
 
         self.connect("close-request", self.on_close)
         self.connect_device()
 
-    # --- widgets ---
+    # ---------- building ----------
 
-    def color_row(self, title, key):
-        btn = Gtk.ColorDialogButton(
-            dialog=Gtk.ColorDialog(with_alpha=False),
-            rgba=hex_to_rgba(self.s[key]), valign=Gtk.Align.CENTER)
-        btn.connect("notify::rgba", self.on_change)
-        row = Adw.ActionRow(title=title, activatable_widget=btn)
-        row.add_suffix(btn)
-        self.colors_group.add(row)
-        btn.row = row
-        return btn
+    def build_header(self):
+        header = Adw.HeaderBar()
+        left = Gtk.Box(spacing=12, margin_start=6)
+        self.logo = Gtk.DrawingArea(content_width=30, content_height=30,
+                                    valign=Gtk.Align.CENTER)
+        self.logo.set_draw_func(self.draw_logo)
+        left.append(self.logo)
+        titles = Gtk.Box(orientation=Gtk.Orientation.VERTICAL,
+                         valign=Gtk.Align.CENTER)
+        titles.append(Gtk.Label(label="Ambiglow", xalign=0,
+                                css_classes=["title-xl"]))
+        self.subtitle = Gtk.Label(xalign=0, css_classes=["dim", "caption"])
+        titles.append(self.subtitle)
+        left.append(titles)
+        header.pack_start(left)
+        header.set_title_widget(Gtk.Box())
 
-    def slider_row(self, title, lo, hi, step, value, unit):
+        self.power = Gtk.ToggleButton(css_classes=["pill", "power"],
+                                      active=self.s["enabled"],
+                                      valign=Gtk.Align.CENTER,
+                                      tooltip_text="Turn the lights on or off")
+        pbox = Gtk.Box(spacing=8)
+        pbox.append(Gtk.Image(icon_name="system-shutdown-symbolic"))
+        self.power_label = Gtk.Label()
+        pbox.append(self.power_label)
+        self.power.set_child(pbox)
+        self.power.connect("toggled", self.on_power)
+        header.pack_end(self.power)
+        return header
+
+    def build_effects(self):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14,
+                      hexpand=True)
+        bar = Gtk.Box(spacing=8)
+        tabs = Adw.WrapBox(child_spacing=8, line_spacing=8, hexpand=True)
+        cats = ["All"] + list(dict.fromkeys(c.category
+                                            for c in fx.EFFECTS.values()))
+        if self.s["category"] not in cats:
+            self.s["category"] = "All"
+        group = None
+        for cat in cats:
+            b = Gtk.ToggleButton(label=cat, css_classes=["pill"],
+                                 active=cat == self.s["category"])
+            if group:
+                b.set_group(group)
+            group = group or b
+            b.connect("toggled", self.on_category, cat)
+            tabs.append(b)
+        bar.append(tabs)
+        self.search = Gtk.SearchEntry(placeholder_text=f"Search "
+                                      f"{len(fx.EFFECTS)} effects",
+                                      valign=Gtk.Align.START, width_chars=16)
+        self.search.connect("search-changed",
+                            lambda *_: self.grid.invalidate_filter())
+        bar.append(self.search)
+        box.append(bar)
+
+        self.grid = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE,
+                                column_spacing=12, row_spacing=12,
+                                homogeneous=True, min_children_per_line=2,
+                                max_children_per_line=8,
+                                valign=Gtk.Align.START)
+        for cls in fx.EFFECTS.values():
+            card = EffectCard(self, cls)
+            self.cards[cls.id] = card
+            self.grid.append(card)
+        self.grid.set_filter_func(self.filter_card)
+        box.append(self.grid)
+        return box
+
+    def build_panel(self):
+        self.panel = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16,
+                             css_classes=["panel"], width_request=300,
+                             valign=Gtk.Align.START)
+        self.panel.append(Gtk.Label(label="Adjust", xalign=0,
+                                    css_classes=["section-title"]))
+        b_row, self.brightness = self.slider("Brightness", 0, 100, 1,
+                                             self.s["brightness"], "%")
+        self.brightness.connect("value-changed", self.on_brightness)
+        self.panel.append(b_row)
+        lrow = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        lrow.append(Gtk.Label(label="Light path", xalign=0))
+        keys = list(lamplayout.LAYOUTS)
+        self.layout_dd = Gtk.DropDown.new_from_strings(
+            list(lamplayout.LAYOUTS.values()))
+        self.layout_dd.set_selected(keys.index(self.s["layout"]))
+        self.layout_dd.set_tooltip_text("How effects travel across the "
+                                        "monitor's lamps")
+        self.layout_dd.connect("notify::selected", lambda d, *_:
+                               self.on_layout(keys[d.get_selected()]))
+        lrow.append(self.layout_dd)
+        self.panel.append(lrow)
+        self.params_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL,
+                                  spacing=16)
+        self.panel.append(self.params_box)
+        self.panel.append(Gtk.Box(css_classes=["sep"]))
+
+        self.monitor_sw = self.switch_row(
+            "Let monitor control lights",
+            "Use the monitor's own menu modes, such as screen-following.",
+            self.s["monitor"], self.on_monitor)
+        self.login_sw = self.switch_row(
+            "Restore at login", "Apply these settings when you sign in.",
+            run.autostart_enabled(), lambda sw, *_: run.set_autostart(
+                sw.get_active()))
+        self.keep_sw = self.switch_row(
+            "Keep effects running", "Animations continue after you close "
+            "this window.", self.s["keep_running"], self.on_keep)
+        return self.panel
+
+    def slider(self, title, lo, hi, step, value, unit):
+        row = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        top = Gtk.Box()
+        top.append(Gtk.Label(label=title, xalign=0, hexpand=True))
+        val = Gtk.Label(css_classes=["dim"])
+        top.append(val)
+        row.append(top)
         scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, lo, hi,
                                          step)
         scale.set_value(value)
-        scale.set_hexpand(False)
-        scale.set_draw_value(True)
-        scale.set_value_pos(Gtk.PositionType.RIGHT)
-        digits = 0 if step >= 1 else 1
-        scale.set_digits(digits)
-        scale.set_format_value_func(
-            lambda _s, v: f"{v:.{digits}f}{unit}")
-        scale.connect("value-changed", self.on_change)
-        row = Adw.ActionRow(title=title)
-        scale.set_size_request(260, -1)
-        row.add_suffix(scale)
-        self.adjust_group.add(row)
-        scale.row = row
-        return scale
+        digits = 0 if step >= 1 else (1 if step >= 0.1 else 2)
 
-    # --- device ---
+        def show(*_):
+            val.set_label(f"{scale.get_value():.{digits}f}{unit}")
+        scale.connect("value-changed", show)
+        show()
+        row.append(scale)
+        return row, scale
+
+    def switch_row(self, title, subtitle, active, handler):
+        row = Gtk.Box(spacing=12)
+        text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, hexpand=True)
+        text.append(Gtk.Label(label=title, xalign=0))
+        text.append(Gtk.Label(label=subtitle, xalign=0, wrap=True,
+                              css_classes=["dim", "caption"]))
+        row.append(text)
+        sw = Gtk.Switch(active=active, valign=Gtk.Align.CENTER)
+        sw.connect("notify::active", handler)
+        row.append(sw)
+        self.panel.append(row)
+        return sw
+
+    def build_params(self):
+        child = self.params_box.get_first_child()
+        while child:
+            nxt = child.get_next_sibling()
+            self.params_box.remove(child)
+            child = nxt
+        eid = self.s["effect"]
+        cls = fx.EFFECTS[eid]
+        values = run.params_for(self.s, eid)
+        for p in cls.params:
+            self.params_box.append(self.param_widget(eid, p, values[p.key]))
+
+    def param_widget(self, eid, p, value):
+        def setv(v):
+            self.s["params"].setdefault(eid, {})[p.key] = v
+            self.queue_save()
+            if self.effect is None or not hasattr(self.effect, "update"):
+                self.restart_effect()
+                return
+            self.effect.update({p.key: v})
+            if not self.effect.animated and self.s["enabled"] \
+                    and not self.s["monitor"]:
+                self.render_frame(first=True)
+                self.hero.queue_draw()
+
+        if p.kind in ("float", "int"):
+            step = p.step if p.kind == "float" else max(1, p.step or 1)
+            unit = "×" if p.key == "speed" else ""
+            row, scale = self.slider(p.label, p.min, p.max, step, value, unit)
+            scale.connect("value-changed", lambda s: setv(
+                int(round(s.get_value())) if p.kind == "int"
+                else round(s.get_value(), 3)))
+            return row
+        row = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        top = Gtk.Box()
+        top.append(Gtk.Label(label=p.label, xalign=0, hexpand=True,
+                             valign=Gtk.Align.CENTER))
+        row.append(top)
+        if p.kind == "color":
+            btn = Gtk.ColorDialogButton(
+                dialog=Gtk.ColorDialog(with_alpha=False),
+                rgba=hex_to_rgba(value), valign=Gtk.Align.CENTER)
+            top.append(btn)
+            tints = Gtk.Box(spacing=8)
+            tint_btns = []
+
+            def mark(hexv):
+                for t, b in tint_btns:
+                    (b.add_css_class if t == hexv.lower()
+                     else b.remove_css_class)("selected")
+
+            for i, t in enumerate(TINTS):
+                b = Gtk.Button(css_classes=["tint", f"tint-{i}"],
+                               tooltip_text=t)
+                b.connect("clicked", lambda _b, t=t: btn.set_rgba(
+                    hex_to_rgba(t)))
+                tint_btns.append((t, b))
+                tints.append(b)
+            row.append(tints)
+            mark(value)
+
+            def changed(b, *_):
+                h = rgba_to_hex(b.get_rgba())
+                mark(h)
+                setv(h)
+            btn.connect("notify::rgba", changed)
+        elif p.kind in ("choice", "palette"):
+            options = list(p.choices) if p.kind == "choice" \
+                else list(fx.PALETTES)
+            dd = Gtk.DropDown.new_from_strings(
+                [o.replace("-", " ").title() for o in options])
+            if value in options:
+                dd.set_selected(options.index(value))
+            dd.connect("notify::selected", lambda d, *_: setv(
+                options[d.get_selected()]))
+            row.append(dd)
+        return row
+
+    # ---------- device ----------
 
     def connect_device(self):
         if self.la:
             self.la.close()
         try:
             self.la = ag.LampArray()
+            self.positions = lamplayout.read_positions(self.la)
+            a = self.la.attributes()
+            self.bounds = (a["width_um"] or 1, a["height_um"] or 1)
             self.banner.set_revealed(False)
+            self.subtitle.set_label(f"Philips Evnia · {self.la.count} lamps "
+                                    "· Connected")
         except ag.DeviceError as e:
             self.la = None
+            self.positions = lamplayout.EVNIA_27M2N8500
+            self.bounds = lamplayout.DEFAULT_BOUNDS
             self.banner.set_title(str(e))
             self.banner.set_revealed(True)
+            self.subtitle.set_label("Philips Evnia · Not connected")
+        self.path = lamplayout.order(self.positions, self.s["layout"])
+        self.build_params()
         self.apply()
 
     def lamp_count(self):
-        return self.la.count if self.la else PREVIEW_LAMPS
+        return len(self.positions)
 
     def send(self, fn):
         if not self.la:
@@ -183,143 +559,198 @@ class Window(Adw.ApplicationWindow):
             self.la = None
             self.banner.set_title(f"Lost connection to the monitor: {e}")
             self.banner.set_revealed(True)
+            self.subtitle.set_label("Philips Evnia · Not connected")
 
-    # --- state ---
+    # ---------- state ----------
 
-    def read_ui(self):
-        s = self.s
-        s["enabled"] = self.power.get_active()
-        s["mode"] = self.modes.get_active_name() or "color"
-        s["color"] = rgba_to_hex(self.c_color.get_rgba())
-        s["grad_start"] = rgba_to_hex(self.c_start.get_rgba())
-        s["grad_end"] = rgba_to_hex(self.c_end.get_rgba())
-        s["breathe"] = rgba_to_hex(self.c_breathe.get_rgba())
-        s["brightness"] = round(self.brightness.get_value())
-        s["speed"] = round(self.speed.get_value(), 1)
+    def queue_save(self):
+        if self.save_id:
+            GLib.source_remove(self.save_id)
 
-    def update_visibility(self):
-        mode, on = self.s["mode"], self.s["enabled"]
-        self.monitor_hint.set_visible(mode == "monitor")
-        self.c_color.row.set_visible(mode == "color")
-        self.c_start.row.set_visible(mode == "gradient")
-        self.c_end.row.set_visible(mode == "gradient")
-        self.c_breathe.row.set_visible(mode == "breathe")
-        self.colors_group.set_visible(mode in ("color", "gradient",
-                                               "breathe"))
-        self.adjust_group.set_visible(mode != "monitor")
-        self.speed.row.set_visible(mode in ANIMATED)
-        for w in (self.modes, self.colors_group, self.adjust_group):
-            w.set_sensitive(on)
+        def do():
+            self.save_id = None
+            run.save(self.s)
+            return False
+        self.save_id = GLib.timeout_add(300, do)
 
-    def on_change(self, *_):
-        self.read_ui()
-        save_settings(self.s)
+    def restart_effect(self):
+        eid = self.s["effect"]
+        self.effect = fx.create(eid, self.lamp_count(),
+                                run.params_for(self.s, eid))
+        self.t0 = self.last = time.monotonic()
         self.apply()
 
-    def compute(self, t):
-        s, n = self.s, self.lamp_count()
-        k = s["brightness"] / 100
-        mode = s["mode"]
-        if mode == "color":
-            return [ag.scale(ag.parse_color(s["color"]), k)] * n
-        if mode == "gradient":
-            return ag.gradient([ag.parse_color(s["grad_start"]),
-                                ag.parse_color(s["grad_end"])], n, k)
-        if mode == "rainbow":
-            return ag.rainbow(n, t, s["speed"], k)
-        if mode == "breathe":
-            return ag.breathe(ag.parse_color(s["breathe"]), n, t,
-                              s["speed"], k)
-        return []
-
     def apply(self):
-        self.update_visibility()
+        s = self.s
+        if self.effect is None or getattr(self.effect, "n",
+                                          self.lamp_count()) != self.lamp_count():
+            eid = s["effect"]
+            self.effect = fx.create(eid, self.lamp_count(),
+                                    run.params_for(s, eid))
         if self.timer:
             GLib.source_remove(self.timer)
             self.timer = None
-        s = self.s
+        self.power_label.set_label("Lights on" if s["enabled"]
+                                   else "Lights off")
+        controls = s["enabled"] and not s["monitor"]
+        self.grid.set_sensitive(controls)
+        self.params_box.set_sensitive(controls)
+        self.brightness.set_sensitive(controls)
+        self.layout_dd.set_sensitive(controls)
+        self.monitor_sw.set_sensitive(s["enabled"])
+        for eid, card in self.cards.items():
+            (card.add_css_class if eid == s["effect"]
+             else card.remove_css_class)("selected")
+
         if not s["enabled"]:
             self.colors = [(0, 0, 0)] * self.lamp_count()
             self.send(lambda la: (la.autonomous(False),
                                   la.fill((0, 0, 0), 0)))
-        elif s["mode"] == "monitor":
+        elif s["monitor"]:
             self.colors = []
             self.send(lambda la: la.autonomous(True))
         else:
-            self.colors = self.compute(time.monotonic() - self.t0)
-            self.send(lambda la: (la.autonomous(False),
-                                  la.frame(self.colors)))
-            if s["mode"] in ANIMATED:
-                interval = 1 / 30
+            self.render_frame(first=True)
+            if self.effect.animated:
+                interval = 1 / run.FPS
                 if self.la:
                     interval = max(interval, self.la.min_interval)
                 self.timer = GLib.timeout_add(round(interval * 1000),
                                               self.tick)
-        self.preview.queue_draw()
+        self.hero.queue_draw()
+        self.logo.queue_draw()
+
+    def render_frame(self, first=False):
+        now = time.monotonic()
+        try:
+            raw = self.effect.render(now - self.t0, 0.0 if first
+                                     else now - self.last)
+        except Exception as e:  # a broken effect shouldn't kill the app
+            print(f"effect {self.s['effect']} failed: {e}", file=sys.stderr)
+            raw = [(0, 0, 0)] * self.lamp_count()
+        self.last = now
+        self.colors = lamplayout.place(run.scaled(raw, self.s["brightness"]),
+                                       self.path)
+        if first:
+            self.send(lambda la: (la.autonomous(False),
+                                  la.frame(self.colors)))
+        else:
+            self.send(lambda la: la.frame(self.colors))
 
     def tick(self):
-        self.colors = self.compute(time.monotonic() - self.t0)
-        self.send(lambda la: la.frame(self.colors))
-        self.preview.queue_draw()
+        self.render_frame()
+        self.hero.queue_draw()
+        self.logo.queue_draw()
         return GLib.SOURCE_CONTINUE
+
+    def hero_text(self):
+        cls = fx.EFFECTS[self.s["effect"]]
+        if not self.s["enabled"]:
+            return "Lights off", "Turn the lights on from the top right.", \
+                "Standby"
+        if self.s["monitor"]:
+            return "Monitor control", "Pick an Ambiglow mode in the " \
+                "monitor's own menu.", "Handed over"
+        return cls.name, cls.description, "Now playing"
+
+    def hero_info(self):
+        if not self.s["enabled"] or self.s["monitor"]:
+            return ""
+        return f"{self.s['brightness']}% · " + (
+            "animated" if self.effect.animated else "static")
+
+    def draw_logo(self, _a, cr, w, h):
+        c = (42, 44, 51)
+        if self.colors and self.s["enabled"]:
+            c = self.colors[len(self.colors) // 2]
+        r, g, b = rgb01(c)
+        glow = cairo.RadialGradient(w / 2, h / 2, 0, w / 2, h / 2, w / 2)
+        glow.add_color_stop_rgba(0, r, g, b, 0.5)
+        glow.add_color_stop_rgba(1, r, g, b, 0)
+        cr.set_source(glow)
+        cr.paint()
+        rounded(cr, 5, 5, w - 10, h - 10, 7)
+        cr.set_source_rgb(r, g, b)
+        cr.fill()
+
+    # ---------- handlers ----------
+
+    def select_effect(self, eid):
+        if eid == self.s["effect"]:
+            return
+        self.s["effect"] = eid
+        self.build_params()
+        self.restart_effect()
+        self.queue_save()
+
+    def filter_card(self, child):
+        cls = child.get_child().cls
+        cat = self.s["category"]
+        if cat != "All" and cls.category != cat:
+            return False
+        q = self.search.get_text().strip().lower()
+        return not q or q in cls.name.lower() or q in cls.description.lower()
+
+    def on_category(self, btn, cat):
+        if btn.get_active():
+            self.s["category"] = cat
+            self.grid.invalidate_filter()
+            self.queue_save()
+
+    def on_power(self, btn):
+        self.s["enabled"] = btn.get_active()
+        self.apply()
+        self.queue_save()
+
+    def on_brightness(self, scale):
+        self.s["brightness"] = round(scale.get_value())
+        if not (self.effect and self.effect.animated):
+            self.render_frame(first=True)
+        self.hero.queue_draw()
+        self.queue_save()
+
+    def on_layout(self, key):
+        self.s["layout"] = key
+        self.path = lamplayout.order(self.positions, key)
+        self.apply()
+        self.queue_save()
+
+    def on_monitor(self, sw, *_):
+        self.s["monitor"] = sw.get_active()
+        self.apply()
+        self.queue_save()
+
+    def on_keep(self, sw, *_):
+        self.s["keep_running"] = sw.get_active()
+        self.queue_save()
 
     def on_close(self, *_):
         if self.timer:
             GLib.source_remove(self.timer)
+            self.timer = None
+        if self.save_id:
+            GLib.source_remove(self.save_id)
+        run.save(self.s)
         if self.la:
             self.la.close()
+            if self.s["keep_running"] and run.is_animated(self.s):
+                run.spawn_background()
         return False
-
-    # --- preview ---
-
-    def draw_preview(self, area, cr, w, h):
-        cr.set_source_rgb(0.07, 0.07, 0.08)
-        cr.paint()
-        n = self.lamp_count()
-        mx, my = 28, h - 26
-        span = w - 2 * mx
-        if not self.colors:  # monitor mode: unknown colors
-            cr.set_source_rgba(1, 1, 1, 0.35)
-            cr.select_font_face("Sans")
-            cr.set_font_size(13)
-            text = "Controlled by monitor"
-            ext = cr.text_extents(text)
-            cr.move_to((w - ext.width) / 2, h / 2 + ext.height / 2)
-            cr.show_text(text)
-            return
-        import cairo
-        step = span / n
-        # soft glow
-        for i, (r, g, b) in enumerate(self.colors):
-            x = mx + step * (i + 0.5)
-            rad = max(step * 2.2, 36)
-            grad = cairo.RadialGradient(x, my, 0, x, my, rad)
-            grad.add_color_stop_rgba(0, r / 255, g / 255, b / 255, 0.45)
-            grad.add_color_stop_rgba(1, r / 255, g / 255, b / 255, 0)
-            cr.set_source(grad)
-            cr.arc(x, my, rad, 0, 2 * math.pi)
-            cr.fill()
-        # lamps
-        for i, (r, g, b) in enumerate(self.colors):
-            x = mx + step * i + step * 0.15
-            cr.set_source_rgb(r / 255, g / 255, b / 255)
-            self.round_rect(cr, x, my - 3, step * 0.7, 6, 3)
-            cr.fill()
-
-    @staticmethod
-    def round_rect(cr, x, y, w, h, r):
-        r = min(r, w / 2, h / 2)
-        cr.new_sub_path()
-        cr.arc(x + w - r, y + r, r, -math.pi / 2, 0)
-        cr.arc(x + w - r, y + h - r, r, 0, math.pi / 2)
-        cr.arc(x + r, y + h - r, r, math.pi / 2, math.pi)
-        cr.arc(x + r, y + r, r, math.pi, 3 * math.pi / 2)
-        cr.close_path()
 
 
 class App(Adw.Application):
     def __init__(self):
         super().__init__(application_id=APP_ID)
+
+    def do_startup(self):
+        Adw.Application.do_startup(self)
+        Adw.StyleManager.get_default().set_color_scheme(
+            Adw.ColorScheme.FORCE_DARK)
+        prov = Gtk.CssProvider()
+        prov.load_from_string(CSS)
+        Gtk.StyleContext.add_provider_for_display(
+            Gdk.Display.get_default(), prov,
+            Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
 
     def do_activate(self):
         win = self.get_active_window() or Window(self)
@@ -327,4 +758,4 @@ class App(Adw.Application):
 
 
 if __name__ == "__main__":
-    sys.exit(App().run(sys.argv))
+    sys.exit(App().run(sys.argv[:1]))
