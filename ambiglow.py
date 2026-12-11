@@ -58,7 +58,10 @@ class LampArray:
     def __init__(self, dev=None):
         dev = dev or find_hidraw()
         if not dev:
-            raise DeviceError("Evnia lighting controller (0cf2:b207) not found.")
+            raise DeviceError(
+                "Lighting controller not found. Connect the monitor's USB "
+                "upstream cable (USB-B or USB-C) to this computer; the video "
+                "cable alone can't control the lights.")
         try:
             self.fd = os.open(dev, os.O_RDWR)
         except PermissionError:

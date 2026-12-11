@@ -2,6 +2,8 @@
 
 Controls the Ambiglow lights of the Philips Evnia 27M2N8500 on Linux. The monitor's USB lighting controller (ENE, `0cf2:b207`) is a standard HID LampArray device, the same interface Windows Dynamic Lighting uses. This project talks to it through `/dev/hidrawN`. It includes a GTK4 app and a command-line tool.
 
+The lights are controlled over USB, so the monitor's USB upstream cable (USB-B, or USB-C carrying data) must be connected to the computer. If the monitor has a KVM or USB-upstream setting in its menu, it must select the port that cable is plugged into. A video cable alone (DisplayPort or HDMI) is not enough.
+
 ## Requirements
 
 - Python 3
